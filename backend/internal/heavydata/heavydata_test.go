@@ -331,3 +331,29 @@ func TestOpenSearchBoolRangeMappingAndAppSyncJSGoja(t *testing.T) {
 		t.Fatalf("expected APPSYNC_JS alias+var output HI ARENA, got %s", rrGQL.Body.String())
 	}
 }
+
+func TestAppSyncHTTPEndpointSSRFGuard(t *testing.T) {
+	blocked := []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://127.0.0.1:8080/api/arena/scenarios",
+		"http://127.0.0.1:4569/latest/meta-data/",
+		"http://localhost:4566/",
+		"https://example.com/hook",
+		"file:///etc/passwd",
+		"http://user:pass@127.0.0.1:19999/",
+	}
+	for _, ep := range blocked {
+		if err := validateAppSyncHTTPEndpoint(ep); err == nil {
+			t.Fatalf("expected endpoint %q blocked, got nil", ep)
+		}
+	}
+	allowed := []string{
+		"http://127.0.0.1:54321/graphql",
+		"http://myapi.alb.ingress.localhost:8080/hook",
+	}
+	for _, ep := range allowed {
+		if err := validateAppSyncHTTPEndpoint(ep); err != nil {
+			t.Fatalf("expected endpoint %q allowed, got %v", ep, err)
+		}
+	}
+}

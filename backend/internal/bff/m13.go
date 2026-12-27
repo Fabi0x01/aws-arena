@@ -524,21 +524,21 @@ func (h *Handler) registerM13Routes() {
 		if c, b := h.callGateway(r.Context(), caller, reg, "autoscaling", http.MethodPost, "/", formHdr, []byte("Action=DescribeAutoScalingGroups&Version=2011-01-01")); c < 400 {
 			var parsed struct {
 				Groups []struct {
-					Name     string `xml:"AutoScalingGroupName"`
-					ARN      string `xml:"AutoScalingGroupARN"`
-					Min      int    `xml:"MinSize"`
-					Max      int    `xml:"MaxSize"`
-					Desired  int    `xml:"DesiredCapacity"`
-					Subnets  string `xml:"VPCZoneIdentifier"`
-					HCType   string `xml:"HealthCheckType"`
-					LTID     string `xml:"LaunchTemplate>LaunchTemplateId"`
-					LTName   string `xml:"LaunchTemplate>LaunchTemplateName"`
-					LTVer    string `xml:"LaunchTemplate>Version"`
-					TGs      []string `xml:"TargetGroupARNs>member"`
-					SPs      []struct {
+					Name    string   `xml:"AutoScalingGroupName"`
+					ARN     string   `xml:"AutoScalingGroupARN"`
+					Min     int      `xml:"MinSize"`
+					Max     int      `xml:"MaxSize"`
+					Desired int      `xml:"DesiredCapacity"`
+					Subnets string   `xml:"VPCZoneIdentifier"`
+					HCType  string   `xml:"HealthCheckType"`
+					LTID    string   `xml:"LaunchTemplate>LaunchTemplateId"`
+					LTName  string   `xml:"LaunchTemplate>LaunchTemplateName"`
+					LTVer   string   `xml:"LaunchTemplate>Version"`
+					TGs     []string `xml:"TargetGroupARNs>member"`
+					SPs     []struct {
 						Name string `xml:"ProcessName"`
 					} `xml:"SuspendedProcesses>member"`
-					Insts    []struct {
+					Insts []struct {
 						ID        string `xml:"InstanceId"`
 						Type      string `xml:"InstanceType"`
 						State     string `xml:"LifecycleState"`

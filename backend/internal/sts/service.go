@@ -35,12 +35,12 @@ type CallerIdentity struct {
 	PrincipalARN       string
 	ParentPrincipalARN string
 	AccessKeyID        string
-	SecretAccessKey string
-	SessionToken    string
-	SessionPolicy   *iam.PolicyDoc
-	ExpiresAt       time.Time
-	IsRoot          bool
-	Inactive        bool
+	SecretAccessKey    string
+	SessionToken       string
+	SessionPolicy      *iam.PolicyDoc
+	ExpiresAt          time.Time
+	IsRoot             bool
+	Inactive           bool
 }
 
 type Service struct {
@@ -81,7 +81,9 @@ func NewService(d *db.Store, iamStore *iam.Store, eval *iam.Evaluator) *Service 
 
 func randKey(prefix string, n int) string {
 	b := make([]byte, n)
-	_, _ = rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		panic("crypto/rand failed: " + err.Error())
+	}
 	return prefix + strings.ToUpper(hex.EncodeToString(b))
 }
 
@@ -193,12 +195,12 @@ func (s *Service) LoadSession(ctx context.Context, sessionID string) error {
 	var loaded []*CallerIdentity
 	for rows.Next() {
 		var (
-			id         CallerIdentity
-			spJSON     *string
-			isRoot     int
-			expStr     string
-			inactive   int
-			parentARN  string
+			id        CallerIdentity
+			spJSON    *string
+			isRoot    int
+			expStr    string
+			inactive  int
+			parentARN string
 		)
 		if err := rows.Scan(
 			&id.AccessKeyID, &id.SessionID, &id.AccountID, &id.PrincipalARN,
@@ -658,10 +660,10 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, caller *Cal
 			PrincipalARN:       fedARN,
 			ParentPrincipalARN: parentARN,
 			AccessKeyID:        randKey("ASIA", 8),
-			SecretAccessKey: randKey("", 20),
-			SessionToken:    randKey("FwoG", 24),
-			SessionPolicy:   sessPol,
-			ExpiresAt:       time.Now().UTC().Add(time.Duration(dur) * time.Second),
+			SecretAccessKey:    randKey("", 20),
+			SessionToken:       randKey("FwoG", 24),
+			SessionPolicy:      sessPol,
+			ExpiresAt:          time.Now().UTC().Add(time.Duration(dur) * time.Second),
 		}
 		_ = s.storeIdentity(r.Context(), id)
 		writeSTSXML(w, http.StatusOK, fmt.Sprintf(

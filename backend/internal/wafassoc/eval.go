@@ -157,20 +157,20 @@ type NotStatement struct {
 }
 
 type Statement struct {
-	IPSetReferenceStatement   *IPSetReferenceStatement   `json:"IPSetReferenceStatement"`
-	ByteMatchStatement        *ByteMatchStatement        `json:"ByteMatchStatement"`
-	RegexMatchStatement       *RegexMatchStatement       `json:"RegexMatchStatement"`
-	SizeConstraintStatement   *SizeConstraintStatement   `json:"SizeConstraintStatement"`
-	SqliMatchStatement        *SqliMatchStatement        `json:"SqliMatchStatement"`
-	XssMatchStatement         *XssMatchStatement         `json:"XssMatchStatement"`
-	RateBasedStatement        *RateBasedStatement        `json:"RateBasedStatement"`
+	IPSetReferenceStatement           *IPSetReferenceStatement           `json:"IPSetReferenceStatement"`
+	ByteMatchStatement                *ByteMatchStatement                `json:"ByteMatchStatement"`
+	RegexMatchStatement               *RegexMatchStatement               `json:"RegexMatchStatement"`
+	SizeConstraintStatement           *SizeConstraintStatement           `json:"SizeConstraintStatement"`
+	SqliMatchStatement                *SqliMatchStatement                `json:"SqliMatchStatement"`
+	XssMatchStatement                 *XssMatchStatement                 `json:"XssMatchStatement"`
+	RateBasedStatement                *RateBasedStatement                `json:"RateBasedStatement"`
 	ManagedRuleGroupStatement         *ManagedRuleGroupStatement         `json:"ManagedRuleGroupStatement"`
 	GeoMatchStatement                 *GeoMatchStatement                 `json:"GeoMatchStatement"`
 	RegexPatternSetReferenceStatement *RegexPatternSetReferenceStatement `json:"RegexPatternSetReferenceStatement"`
 	RuleGroupReferenceStatement       *RuleGroupReferenceStatement       `json:"RuleGroupReferenceStatement"`
 	AndStatement                      *AndStatement                      `json:"AndStatement"`
-	OrStatement               *OrStatement               `json:"OrStatement"`
-	NotStatement              *NotStatement              `json:"NotStatement"`
+	OrStatement                       *OrStatement                       `json:"OrStatement"`
+	NotStatement                      *NotStatement                      `json:"NotStatement"`
 }
 
 type Rule struct {

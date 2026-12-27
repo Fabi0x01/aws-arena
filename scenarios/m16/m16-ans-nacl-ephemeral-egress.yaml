@@ -2,7 +2,7 @@ id: m16-ans-nacl-ephemeral-egress
 title: Fix Stateless NACL Blocking Outbound Ephemeral Return Traffic
 domain: Networking
 difficulty: easy
-cert_tracks: [ANS-C01, SOA-C02]
+cert_tracks: [ANS-C01, SOA-C03]
 estimated_minutes: 10
 summary: Allow outbound ephemeral TCP ports 1024-65535 on the custom subnet Network ACL so HTTP return packets are not dropped.
 regions: [us-east-1]

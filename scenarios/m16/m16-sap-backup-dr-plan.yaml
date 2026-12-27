@@ -2,7 +2,7 @@ id: m16-sap-backup-dr-plan
 title: Assign Critical S3 Bucket to Enterprise DR Backup Plan
 domain: Operations
 difficulty: medium
-cert_tracks: [SAP-C02, SOA-C02]
+cert_tracks: [SAP-C03, SOA-C03]
 estimated_minutes: 15
 summary: Attach arena-dr-data-m16 to the dr-daily-plan AWS Backup plan using DRBackupRole.
 regions: [us-east-1]

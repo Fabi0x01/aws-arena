@@ -142,9 +142,9 @@ func TestM17ResourcePolicyInterceptionBugsAndPostSuccessCommit(t *testing.T) {
 
 	// 1. SQS SetQueueAttributes with Attribute.12 (beyond old limit of 10) and QueueUrl carrying target region/account.
 	sqsForm := url.Values{
-		"Action":            {"SetQueueAttributes"},
-		"QueueUrl":          {"https://sqs.us-west-2.amazonaws.com/222222222222/attr12"},
-		"Attribute.12.Name": {"Policy"},
+		"Action":             {"SetQueueAttributes"},
+		"QueueUrl":           {"https://sqs.us-west-2.amazonaws.com/222222222222/attr12"},
+		"Attribute.12.Name":  {"Policy"},
 		"Attribute.12.Value": {polJSON},
 	}.Encode()
 	sqsReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(sqsForm))
@@ -162,9 +162,9 @@ func TestM17ResourcePolicyInterceptionBugsAndPostSuccessCommit(t *testing.T) {
 	// 2. SQS failure (400) MUST NOT overwrite/persist a ghost policy.
 	sqsStatus = http.StatusBadRequest
 	failForm := url.Values{
-		"Action":           {"SetQueueAttributes"},
-		"QueueUrl":         {"http://127.0.0.1:4566/111111111111/ghost-q"},
-		"Attribute.1.Name": {"Policy"},
+		"Action":            {"SetQueueAttributes"},
+		"QueueUrl":          {"http://127.0.0.1:4566/111111111111/ghost-q"},
+		"Attribute.1.Name":  {"Policy"},
 		"Attribute.1.Value": {polJSON},
 	}.Encode()
 	failReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(failForm))
@@ -237,9 +237,9 @@ func TestM17ResourcePolicyInterceptionBugsAndPostSuccessCommit(t *testing.T) {
 	sqsStatus = http.StatusOK
 	snsStatus = http.StatusOK
 	qsSQS := url.Values{
-		"Action":           {"SetQueueAttributes"},
-		"QueueUrl":         {"http://127.0.0.1:4566/111111111111/qs-q"},
-		"Attribute.1.Name": {"Policy"},
+		"Action":            {"SetQueueAttributes"},
+		"QueueUrl":          {"http://127.0.0.1:4566/111111111111/qs-q"},
+		"Attribute.1.Name":  {"Policy"},
 		"Attribute.1.Value": {polJSON},
 	}.Encode()
 	qsSQSReq := httptest.NewRequest(http.MethodGet, "/?"+qsSQS, nil)

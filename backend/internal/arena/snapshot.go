@@ -139,10 +139,10 @@ type snapshotTableData struct {
 }
 
 type snapshotBundle struct {
-	SchemaVersion int                          `json:"schema_version"`
-	Scope         string                       `json:"scope"`
-	Excluded      []string                     `json:"excluded"`
-	CreatedAt     string                       `json:"created_at"`
+	SchemaVersion  int                          `json:"schema_version"`
+	Scope          string                       `json:"scope"`
+	Excluded       []string                     `json:"excluded"`
+	CreatedAt      string                       `json:"created_at"`
 	TunnelToken    string                       `json:"tunnel_token,omitempty"`
 	DefaultAKID    string                       `json:"default_access_key_id,omitempty"`
 	FlociDataTarGZ string                       `json:"floci_data_tar_gz,omitempty"`
@@ -175,12 +175,12 @@ func readTableColumns(ctx context.Context, q interface {
 	var cols []tableColInfo
 	for rows.Next() {
 		var (
-			cid      int
-			name     string
-			colType  string
-			notNull  int
-			dflt     sql.NullString
-			pk       int
+			cid     int
+			name    string
+			colType string
+			notNull int
+			dflt    sql.NullString
+			pk      int
 		)
 		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
 			return nil, err

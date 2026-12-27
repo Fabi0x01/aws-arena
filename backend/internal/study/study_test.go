@@ -129,8 +129,8 @@ func TestExamSimulatorAntiCheatGradingAndHTTP(t *testing.T) {
 	mux := http.NewServeMux()
 	svc.RegisterRoutes(mux)
 
-	// Start 6-question SCS-C02 exam via HTTP.
-	body := `{"track":"SCS-C02","mode":"timed","question_count":6,"time_limit_minutes":10}`
+	// Start 6-question SCS-C03 exam via HTTP.
+	body := `{"track":"SCS-C03","mode":"timed","question_count":6,"time_limit_minutes":10}`
 	req := httptest.NewRequest(http.MethodPost, "/api/arena/exams/start", bytes.NewBufferString(body))
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
@@ -157,11 +157,17 @@ func TestExamSimulatorAntiCheatGradingAndHTTP(t *testing.T) {
 		t.Fatalf("anti-cheat violation: in-progress GET leaked answer key")
 	}
 
-	// Answer all questions correctly using canonical map.
+	// Answer all questions correctly by locating each canonical correct option text inside shuffled options.
 	answers := map[string]int{}
 	for _, pq := range started.Questions {
 		q, _ := questionByID(pq.ID)
-		answers[pq.ID] = q.CorrectIndex
+		wantText := q.Options[q.CorrectIndex]
+		for idx, opt := range pq.Options {
+			if opt == wantText {
+				answers[pq.ID] = idx
+				break
+			}
+		}
 	}
 	subJSON, _ := json.Marshal(map[string]any{"answers": answers})
 	subReq := httptest.NewRequest(http.MethodPost, "/api/arena/exams/"+started.Attempt.ID+"/submit", bytes.NewReader(subJSON))
@@ -198,21 +204,36 @@ func TestExamSimulatorAntiCheatGradingAndHTTP(t *testing.T) {
 	}
 }
 
-func TestRemediationGuardsAndBalancedAnswers(t *testing.T) {
-	// 1. Answer distribution is evenly balanced across A/B/C/D (72 each across 288 Qs).
-	dist := [4]int{}
-	for _, q := range questionsForTrack("All") {
-		dist[q.CorrectIndex]++
-	}
-	if dist != [4]int{72, 72, 72, 72} {
-		t.Fatalf("expected balanced A-D distribution [72 72 72 72], got %v", dist)
-	}
-
+func TestRemediationGuardsAndShuffledAnswers(t *testing.T) {
+	// 1. Per-attempt crypto/rand option shuffling spreads correct answers across A/B/C/D (not deterministic).
 	st, _ := openTestDB(t)
 	svc := NewService(st)
+	ctx := context.Background()
+	dist := [4]int{}
+	for i := 0; i < 6; i++ {
+		ex, err := svc.StartExam(ctx, StartExamRequest{Track: "All", Mode: "practice", QuestionCount: 48}, time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, pq := range ex.Questions {
+			q, _ := questionByID(pq.ID)
+			wantText := q.Options[q.CorrectIndex]
+			for idx, opt := range pq.Options {
+				if opt == wantText {
+					dist[idx]++
+					break
+				}
+			}
+		}
+	}
+	for _, c := range dist {
+		if c == 0 {
+			t.Fatalf("expected shuffled correct answers across all A-D positions, got %v", dist)
+		}
+	}
+
 	mux := http.NewServeMux()
 	svc.RegisterRoutes(mux)
-	ctx := context.Background()
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 
 	// 2. Review a card, verify malformed JSON on /reset returns 400 and does NOT wipe progress.
@@ -298,7 +319,7 @@ func TestExamVariantsDisjointUniqueAndBalanced(t *testing.T) {
 
 	seenIDs := map[string]bool{}
 	seenStems := map[string]string{}
-	tracks := []string{"SAA-C03", "SOA-C02", "DVA-C02", "SAP-C02", "SCS-C02", "ANS-C01"}
+	tracks := []string{"SAA-C03", "SOA-C03", "DVA-C03", "SAP-C03", "SCS-C03", "ANS-C01"}
 	tokenSets := make([]map[string]bool, len(all))
 
 	for i, q := range all {
@@ -334,7 +355,12 @@ func TestExamVariantsDisjointUniqueAndBalanced(t *testing.T) {
 		}
 	}
 
-	// Verify 4 variants x 12 questions per track with zero overlap and [3,3,3,3] balance.
+	// Verify 4 variants x 12 questions per track with zero overlap and zero LLM artifacts.
+	for _, q := range all {
+		if strings.Contains(q.Stem, "Wait —") || strings.Contains(q.Explanation, "Wait —") {
+			t.Errorf("question %s contains conversational LLM artifact", q.ID)
+		}
+	}
 	for _, tr := range tracks {
 		vars := variantsForTrack(tr)
 		if len(vars) != 4 {
@@ -346,17 +372,25 @@ func TestExamVariantsDisjointUniqueAndBalanced(t *testing.T) {
 			if len(qs) != 12 {
 				t.Fatalf("track %s variant %d expected 12 questions, got %d", tr, v, len(qs))
 			}
-			dist := [4]int{}
 			for _, q := range qs {
 				if prevV, exists := usedInTrack[q.ID]; exists {
 					t.Fatalf("question %s appears in both variant %d and %d of %s", q.ID, prevV, v, tr)
 				}
 				usedInTrack[q.ID] = v
-				dist[q.CorrectIndex]++
 			}
-			if dist != [4]int{3, 3, 3, 3} {
-				t.Fatalf("track %s variant %d expected A-D balance [3 3 3 3], got %v", tr, v, dist)
-			}
+		}
+	}
+
+	// Verify legacy track aliases normalize seamlessly.
+	for old, want := range map[string]string{"SOA-C02": "SOA-C03", "DVA-C02": "DVA-C03", "SAP-C02": "SAP-C03", "SCS-C02": "SCS-C03"} {
+		if got := NormalizeTrackCode(old); got != want {
+			t.Fatalf("NormalizeTrackCode(%q)=%q want %q", old, got, want)
+		}
+		if !ValidTrack(old) {
+			t.Fatalf("expected legacy alias %q accepted by ValidTrack", old)
+		}
+		if g := ListGuides(old); len(g) != 1 || g[0].Code != want {
+			t.Fatalf("ListGuides(%q) expected %s, got %+v", old, want, g)
 		}
 	}
 
@@ -391,6 +425,67 @@ func TestExamVariantsDisjointUniqueAndBalanced(t *testing.T) {
 	}
 	if len(seenAcrossVars) != 48 {
 		t.Fatalf("expected 48 unique SAA-C03 questions across 4 variants, got %d", len(seenAcrossVars))
+	}
+
+	// Per-attempt option shuffling: repeated attempts produce different option orderings,
+	// and grading matches the shuffled option text returned to the learner.
+	a1, err := svc.StartExam(context.Background(), StartExamRequest{Track: "SAA-C03", Variant: 1, Mode: "practice", QuestionCount: 12}, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a1Map := map[string][]string{}
+	for _, pq := range a1.Questions {
+		a1Map[pq.ID] = pq.Options
+	}
+	diffSeen := false
+	for attempt := 0; attempt < 4 && !diffSeen; attempt++ {
+		a2, err := svc.StartExam(context.Background(), StartExamRequest{Track: "SAA-C03", Variant: 1, Mode: "practice", QuestionCount: 12}, time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, pq := range a2.Questions {
+			orig := a1Map[pq.ID]
+			for idx := range pq.Options {
+				if pq.Options[idx] != orig[idx] {
+					diffSeen = true
+					break
+				}
+			}
+			if diffSeen {
+				break
+			}
+		}
+	}
+	if !diffSeen {
+		t.Fatal("expected per-attempt option shuffling across repeated exam attempts")
+	}
+	// Reloading in-progress attempt preserves exact shuffled option order, and submitting canonical answer scores 100%.
+	reloaded, err := svc.GetExam(context.Background(), a1.Attempt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answers := map[string]int{}
+	for i, pq := range reloaded.Questions {
+		origOpts := a1.Questions[i].Options
+		for j := range pq.Options {
+			if pq.Options[j] != origOpts[j] {
+				t.Fatalf("GetExam changed option order for %s", pq.ID)
+			}
+		}
+		canonical, _ := questionByID(pq.ID)
+		wantText := canonical.Options[canonical.CorrectIndex]
+		for j, opt := range pq.Options {
+			if opt == wantText {
+				answers[pq.ID] = j
+			}
+		}
+	}
+	submitted, err := svc.SubmitExam(context.Background(), a1.Attempt.ID, answers, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if submitted.Attempt.CorrectCount != 12 || submitted.Attempt.ScorePercent != 100 {
+		t.Fatalf("expected 12/12 (100%%) grading shuffled options, got %d/%d (%.1f%%)", submitted.Attempt.CorrectCount, submitted.Attempt.TotalCount, submitted.Attempt.ScorePercent)
 	}
 
 	// Invalid variant guards.

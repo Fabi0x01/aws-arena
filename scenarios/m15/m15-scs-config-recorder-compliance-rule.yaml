@@ -2,7 +2,7 @@ id: m15-scs-config-recorder-compliance-rule
 title: Add AWS Config Compliance Rule for Public S3 Buckets
 domain: Governance
 difficulty: medium
-cert_tracks: [SCS-C02, SAP-C02]
+cert_tracks: [SCS-C03, SAP-C03]
 estimated_minutes: 15
 summary: Deploy the managed S3_BUCKET_PUBLIC_READ_PROHIBITED Config rule backed by the active configuration recorder.
 regions: [us-east-1]

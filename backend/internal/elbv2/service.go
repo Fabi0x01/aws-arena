@@ -63,8 +63,8 @@ func NewService(store *Store, ec2Store *ec2cp.Store, rec *reconciler.Reconciler,
 	return s
 }
 
-func (s *Service) Store() *Store                 { return s.store }
-func (s *Service) TCPProxies() *TCPProxyManager  { return s.tcp }
+func (s *Service) Store() *Store                     { return s.store }
+func (s *Service) TCPProxies() *TCPProxyManager      { return s.tcp }
 func (s *Service) NLBListeners() *NLBListenerManager { return s.nlb }
 
 func (s *Service) SetIPTargetResolver(fn IPTargetResolver) {
@@ -407,7 +407,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		lb := LoadBalancer{
 			ARN: arn, Name: name, AccountID: acct, Region: reg, Type: typ, Scheme: scheme,
 			DNSName: dnsName,
-			VpcID: vpcID, SubnetIDs: subIDs, SecurityGroupIDs: sgIDs,
+			VpcID:   vpcID, SubnetIDs: subIDs, SecurityGroupIDs: sgIDs,
 			State: "active", CreatedTime: time.Now().UTC().Format(time.RFC3339),
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "lb", arn, lb)

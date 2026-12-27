@@ -78,7 +78,7 @@ func TestServeECSExecGuards(t *testing.T) {
 
 	// Disabled execute command task -> 403.
 	_ = ecsStore.PutTask(ctx, sess.ID, ecs.Task{
-		TaskArn: "arn:aws:ecs:us-east-1:111111111111:task/c1/t-disabled",
+		TaskArn:   "arn:aws:ecs:us-east-1:111111111111:task/c1/t-disabled",
 		AccountID: "111111111111", Region: "us-east-1", LastStatus: "RUNNING",
 		ContainerIDs: []string{"ctr-1"}, EnableExecuteCommand: false,
 	})
@@ -93,7 +93,7 @@ func TestServeECSExecGuards(t *testing.T) {
 
 	// Enabled task, caller lacks ecs:ExecuteCommand -> 403.
 	_ = ecsStore.PutTask(ctx, sess.ID, ecs.Task{
-		TaskArn: "arn:aws:ecs:us-east-1:111111111111:task/c1/t-enabled",
+		TaskArn:   "arn:aws:ecs:us-east-1:111111111111:task/c1/t-enabled",
 		AccountID: "111111111111", Region: "us-east-1", LastStatus: "RUNNING",
 		ContainerIDs: []string{"ctr-2"}, EnableExecuteCommand: true,
 	})

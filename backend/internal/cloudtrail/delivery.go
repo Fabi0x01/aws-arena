@@ -1300,7 +1300,7 @@ func (m *DeliveryManager) callGateway(ctx context.Context, sid, acct, reg, servi
 	if strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
 		req.Header.Set("X-Amz-Security-Token", caller.SessionToken)
 	}
-	gateway.SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, reg, service, m.now())
+	gateway.SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, reg, service, time.Now().UTC())
 	rr := httptest.NewRecorder()
 	m.gw.ServeHTTP(rr, req)
 	return rr.Code, rr.Body.Bytes(), nil

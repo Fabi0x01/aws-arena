@@ -27,11 +27,11 @@ func TestRunInstancesNetworkInterfaceFields(t *testing.T) {
 
 	// AWS CLI v2 packs SubnetId, Groups, and AssociatePublicIpAddress under NetworkInterface.1.*
 	runRec := callEC2(t, svc, caller, url.Values{
-		"Action":                                    {"RunInstances"},
-		"ImageId":                                   {"ami-arena-al2023"},
-		"InstanceType":                              {"t3.micro"},
-		"NetworkInterface.1.DeviceIndex":            {"0"},
-		"NetworkInterface.1.SubnetId":               {subID},
+		"Action":                                      {"RunInstances"},
+		"ImageId":                                     {"ami-arena-al2023"},
+		"InstanceType":                                {"t3.micro"},
+		"NetworkInterface.1.DeviceIndex":              {"0"},
+		"NetworkInterface.1.SubnetId":                 {subID},
 		"NetworkInterface.1.SecurityGroupId.1":        {sgID},
 		"NetworkInterface.1.AssociatePublicIpAddress": {"true"},
 	})

@@ -2,7 +2,7 @@ id: m3-lambda-vpc-vpce-s3
 title: Restore VPC Lambda Access to S3 via Gateway Endpoint
 domain: Serverless & Networking
 difficulty: medium
-cert_tracks: [DVA-C02, SAA-C03]
+cert_tracks: [DVA-C03, SAA-C03]
 estimated_minutes: 20
 summary: A VPC-attached Python Lambda function in an isolated private subnet cannot reach S3 until a Gateway VPC Endpoint is attached to its route table.
 regions:

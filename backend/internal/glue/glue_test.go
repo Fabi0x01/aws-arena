@@ -23,7 +23,13 @@ func TestGlueCrawlerSchemaInferenceAndJobRun(t *testing.T) {
 	defer d.Close()
 
 	fake := dockerctl.NewFakeClient()
-	fake.WaitFn = func(_ context.Context, _ string) (int, error) { return 0, nil }
+	var captured dockerctl.ContainerSpec
+	fake.WaitFn = func(_ context.Context, id string) (int, error) {
+		if sp, ok := fake.Containers[id]; ok {
+			captured = sp
+		}
+		return 0, nil
+	}
 	svc := NewService(d, fake)
 	fakeGW := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.RawQuery, "list-type=2") {
@@ -80,5 +86,12 @@ func TestGlueCrawlerSchemaInferenceAndJobRun(t *testing.T) {
 	run := call("GetJobRun", map[string]any{"JobName": "etl-job", "RunId": runID})["JobRun"].(map[string]any)
 	if run["JobRunState"] != "SUCCEEDED" {
 		t.Fatalf("expected SUCCEEDED job run, got %+v", run)
+	}
+	sp := captured
+	if sp.Labels["aws-arena.session"] != "s1" || sp.Labels["aws-arena.role"] != "glue" {
+		t.Fatalf("expected aws-arena.session teardown labels, got %+v", sp.Labels)
+	}
+	if len(sp.CapDrop) != 1 || sp.CapDrop[0] != "ALL" || !sp.ReadOnly || sp.PidsLimit <= 0 || sp.MemoryBytes <= 0 || len(sp.SecurityOpt) == 0 {
+		t.Fatalf("expected hardened Glue container spec, got %+v", sp)
 	}
 }

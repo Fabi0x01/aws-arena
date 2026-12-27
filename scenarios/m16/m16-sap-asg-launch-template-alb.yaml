@@ -2,7 +2,7 @@ id: m16-sap-asg-launch-template-alb
 title: Wire Auto Scaling Fleet to Target Group and Restore Capacity
 domain: Compute
 difficulty: medium
-cert_tracks: [SAP-C02, SAA-C03]
+cert_tracks: [SAP-C03, SAA-C03]
 estimated_minutes: 15
 summary: Attach target group sap-web-tg to Auto Scaling Group sap-web-asg and scale desired capacity to 2.
 regions: [us-east-1]

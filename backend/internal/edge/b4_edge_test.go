@@ -37,7 +37,7 @@ func TestB4APIGWJWTAuthorizerKeyThrottleMockVTL(t *testing.T) {
 	}
 	cfg := &APIGWConfig{
 		APIID: "a1", AccountID: "111111111111", Region: "us-east-1",
-		APIKeys: map[string]bool{"secret-key": true},
+		APIKeys:   map[string]bool{"secret-key": true},
 		RateLimit: 2, BurstLimit: 2,
 		StageVariables: map[string]string{"env": "prod"},
 	}

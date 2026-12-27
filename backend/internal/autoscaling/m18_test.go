@@ -239,7 +239,7 @@ func TestM18ASGTerminateSetHealthCooldownAndTargetTracking(t *testing.T) {
 		"PolicyName":           {"cpu-target"},
 		"PolicyType":           {"TargetTrackingScaling"},
 		"Cooldown":             {"60"},
-		"TargetTrackingConfiguration.TargetValue":                                      {"70"},
+		"TargetTrackingConfiguration.TargetValue":                                        {"70"},
 		"TargetTrackingConfiguration.PredefinedMetricSpecification.PredefinedMetricType": {"ASGAverageCPUUtilization"},
 	})
 	if ttRec.Code != http.StatusOK || capturedAlarmName == "" || !strings.Contains(ttRec.Body.String(), "<Alarms>") {
@@ -413,7 +413,7 @@ func TestM18ASGAlarmFailureDeleteAndTerminatePersistOnReconcileErr(t *testing.T)
 		"AutoScalingGroupName": {"alarm-asg"},
 		"PolicyName":           {"tt-403"},
 		"PolicyType":           {"TargetTrackingScaling"},
-		"TargetTrackingConfiguration.TargetValue":                                      {"60"},
+		"TargetTrackingConfiguration.TargetValue":                                        {"60"},
 		"TargetTrackingConfiguration.PredefinedMetricSpecification.PredefinedMetricType": {"ASGAverageCPUUtilization"},
 	})
 	if ttFail.Code != http.StatusOK || strings.Contains(ttFail.Body.String(), "<Alarms>") {
@@ -426,7 +426,7 @@ func TestM18ASGAlarmFailureDeleteAndTerminatePersistOnReconcileErr(t *testing.T)
 		"AutoScalingGroupName": {"alarm-asg"},
 		"PolicyName":           {"tt-ok"},
 		"PolicyType":           {"TargetTrackingScaling"},
-		"TargetTrackingConfiguration.TargetValue":                                      {"70"},
+		"TargetTrackingConfiguration.TargetValue":                                        {"70"},
 		"TargetTrackingConfiguration.PredefinedMetricSpecification.PredefinedMetricType": {"ASGAverageCPUUtilization"},
 	})
 	if ttOK.Code != http.StatusOK || !strings.Contains(ttOK.Body.String(), "<AlarmARN>") {

@@ -1,73 +1,70 @@
 package study
 
 var extraSOAQuestions = []ExamQuestion{
-	// --- SOA-C02 Variant 2: Production Architecture & Operations (12) ---
+	// --- SOA-C03 Variant 2: Production Architecture & Operations (12) ---
 	{
-		ID: "eq-soa-13", Track: "SOA-C02", Variant: 2, Domain: "Monitoring",
-		Stem: "A SysOps engineer needs to alert an on-call team via SNS whenever an application emits more than 5 HTTP 500 lines inside /aws/app/checkout within 5 minutes, without installing a custom log parser daemon. What should be configured?",
+		ID: "eq-soa-13", Track: "SOA-C03", Variant: 2, Domain: "Monitoring",
+		Stem: "An on-call CloudOps team receives duplicate SNS alerts whenever a single EC2 host experiences high CPU and high memory together during deployments. Which CloudWatch feature combines multiple alarm states into a single actionable alert?",
 		Options: []string{
-			"A CloudWatch Logs Metric Filter matching the HTTP 500 pattern paired with a CloudWatch Metric Alarm targeting an SNS topic.",
-			"An S3 Lifecycle rule emailing daily access logs.",
-			"An IAM Access Analyzer finding export.",
-			"A Route 53 health check targeting localhost.",
+			"A CloudWatch Composite Alarm evaluating boolean logic across the underlying metric alarms.",
+			"A CloudWatch Logs retention policy applied to the application log group.",
+			"A second identical CloudWatch metric alarm with a longer evaluation period.",
+			"An EC2 Auto Recovery alarm configured on the instance status check.",
 		},
 		CorrectIndex: 0,
-		Explanation:  "Metric filters convert matching CloudWatch log events into numeric metrics that alarms can monitor and route to SNS.",
-		RelatedScenarioID: "m15-soa-logs-retention-metric-filter",
+		Explanation:  "CloudWatch Composite Alarms evaluate rule expressions (AND/OR/NOT) over multiple child alarms to suppress noisy cascading notifications.",
 	},
 	{
-		ID: "eq-soa-14", Track: "SOA-C02", Variant: 2, Domain: "Monitoring",
-		Stem: "Operations notices CloudWatch Logs storage bills climbing every month because dozens of microservice log groups have retention set to Never Expire. What is the lowest-effort remediation?",
+		ID: "eq-soa-14", Track: "SOA-C03", Variant: 2, Domain: "Operations",
+		Stem: "A CloudOps team must execute a repeatable multi-step remediation workflow (snapshot EBS volume, detach, notify Slack, await operator approval) using an assumed IAM service role. Which AWS Systems Manager capability supports this natively?",
 		Options: []string{
-			"Delete the CloudWatch log groups completely every Friday.",
-			"Apply an explicit retention policy (for example 30 or 90 days) via PutRetentionPolicy on every log group.",
-			"Disable IAM permissions for logs:PutLogEvents on all services.",
-			"Move CloudWatch Logs inside an EBS Cold HDD volume.",
+			"Systems Manager Automation runbooks with an aws:approve step and AutomationAssumeRole.",
+			"Systems Manager Parameter Store SecureString hierarchies.",
+			"AWS CloudTrail Insights anomaly detection.",
+			"AWS Config managed detective rules without remediation actions.",
 		},
-		CorrectIndex: 1,
-		Explanation:  "Setting explicit log group retention periods automatically ages out expired log streams and caps storage spend.",
-		RelatedScenarioID: "m15-soa-logs-retention-metric-filter",
+		CorrectIndex: 0,
+		Explanation:  "SSM Automation executes versioned YAML/JSON runbooks with branching, approvals, and scoped IAM AssumeRole execution.",
 	},
 	{
-		ID: "eq-soa-15", Track: "SOA-C02", Variant: 2, Domain: "Operations",
+		ID: "eq-soa-15", Track: "SOA-C03", Variant: 2, Domain: "Operations",
 		Stem: "An EC2 fleet runs in private subnets and needs automated monthly OS security patching with defined maintenance windows and rollback tracking. Which AWS Systems Manager feature delivers this?",
 		Options: []string{
 			"Systems Manager Patch Manager with Patch Baselines and Maintenance Windows.",
 			"AWS CloudTrail Insights.",
-			"Amazon Rekognition video labels.",
+			"AWS Elastic Beanstalk managed platform updates.",
 			"AWS Budgets billing alerts.",
 		},
 		CorrectIndex: 0,
 		Explanation:  "Patch Manager evaluates instances against Patch Baselines and executes installs safely inside scheduled Maintenance Windows.",
 	},
 	{
-		ID: "eq-soa-16", Track: "SOA-C02", Variant: 2, Domain: "CostOptimization",
-		Stem: "A weekly audit discovers 40 gp3 EBS volumes left in the 'available' state for over 60 days after EC2 terminations. What is the safest operational workflow to reclaim cost without losing critical data?",
+		ID: "eq-soa-16", Track: "SOA-C03", Variant: 2, Domain: "CostOptimization",
+		Stem: "An S3 data lake contains millions of objects across multiple accounts with unpredictable access patterns. CloudOps needs organization-wide storage metrics and automated tiering without retrieval fees. Which combination best fits?",
 		Options: []string{
-			"Delete all unattached volumes immediately without notification.",
-			"Snapshot unattached volumes to AWS Backup/EBS Snapshots, tag owners for confirmation, and delete only unreferenced volumes after the grace window.",
-			"Attach every orphan volume to a bastion host.",
-			"Convert the volumes to Public S3 buckets.",
+			"Enable Amazon S3 Storage Lens for visibility and transition objects to S3 Intelligent-Tiering.",
+			"Enable S3 Object Lock Compliance mode on all prefixes.",
+			"Move every object manually to S3 Glacier Deep Archive every night.",
+			"Convert all buckets to S3 One Zone-IA with Cross-Region Replication.",
 		},
-		CorrectIndex: 1,
-		Explanation:  "Creating snapshots preserves point-in-time recovery before deleting idle 'available' volumes that still accrue full monthly charges.",
-		RelatedScenarioID: "m5-soa-ebs-unattached-volume",
+		CorrectIndex: 0,
+		Explanation:  "S3 Storage Lens gives org-wide usage and activity dashboards, while S3 Intelligent-Tiering automatically shifts objects across access tiers with no retrieval charges.",
 	},
 	{
-		ID: "eq-soa-17", Track: "SOA-C02", Variant: 2, Domain: "Deployment",
+		ID: "eq-soa-17", Track: "SOA-C03", Variant: 2, Domain: "Deployment",
 		Stem: "An operations team must update a live CloudFormation stack containing stateful RDS resources. Engineers want to inspect whether any resource will be replaced or deleted BEFORE changes execute. Which CloudFormation feature provides this preview?",
 		Options: []string{
 			"Create and inspect a CloudFormation Change Set prior to calling ExecuteChangeSet.",
 			"Run DeleteStack followed by CreateStack.",
-			"Call ValidateTemplate on a blank file.",
-			"Disable CloudTrail logging during stack updates.",
+			"Enable termination protection and run UpdateStack directly.",
+			"Export the template to an S3 bucket and re-import it as a new stack.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Change Sets compute the exact add/modify/remove/replacement diff against live stack resources before execution.",
+		CorrectIndex:      0,
+		Explanation:       "Change Sets compute the exact add/modify/remove/replacement diff against live stack resources before execution.",
 		RelatedScenarioID: "m15-soa-cloudformation-changeset-execute",
 	},
 	{
-		ID: "eq-soa-18", Track: "SOA-C02", Variant: 2, Domain: "Monitoring",
+		ID: "eq-soa-18", Track: "SOA-C03", Variant: 2, Domain: "Monitoring",
 		Stem: "You want to track memory utilization and root filesystem disk usage (%) for Linux EC2 instances inside Amazon CloudWatch, because default EC2 host metrics do not include them. How do you collect them?",
 		Options: []string{
 			"Enable Detailed Monitoring (1-minute interval) on EC2 only.",
@@ -79,7 +76,7 @@ var extraSOAQuestions = []ExamQuestion{
 		Explanation:  "Memory and disk metrics are guest OS telemetry not visible to the hypervisor; the CloudWatch Agent pushes them as custom metrics.",
 	},
 	{
-		ID: "eq-soa-19", Track: "SOA-C02", Variant: 2, Domain: "Operations",
+		ID: "eq-soa-19", Track: "SOA-C03", Variant: 2, Domain: "Operations",
 		Stem: "A team stores non-secret application flags (log level, feature toggles, max retries) in Systems Manager Parameter Store and database credentials in Secrets Manager. Which IAM permission mistake commonly causes EC2 startup failures when reading encrypted SecureString parameters?",
 		Options: []string{
 			"Missing kms:Decrypt permission on the KMS key encrypting the SecureString parameter.",
@@ -87,12 +84,12 @@ var extraSOAQuestions = []ExamQuestion{
 			"Missing route53:DeleteHostedZone permission.",
 			"Missing ec2:CreateTransitGateway permission.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Reading SecureString values requires both ssm:GetParameter(s) and kms:Decrypt on the associated KMS key.",
+		CorrectIndex:      0,
+		Explanation:       "Reading SecureString values requires both ssm:GetParameter(s) and kms:Decrypt on the associated KMS key.",
 		RelatedScenarioID: "m5-soa-ssm-parameter-secret-access",
 	},
 	{
-		ID: "eq-soa-20", Track: "SOA-C02", Variant: 2, Domain: "Reliability",
+		ID: "eq-soa-20", Track: "SOA-C03", Variant: 2, Domain: "Reliability",
 		Stem: "An Auto Scaling Group runs instances behind a Classic/Application Load Balancer. One EC2 instance passes EC2 system/instance status checks, but its web app crashed so HTTP /health returns 500. How do you make ASG replace it automatically?",
 		Options: []string{
 			"Set the Auto Scaling Group health check type to ELB instead of EC2 and configure an appropriate grace period.",
@@ -100,12 +97,12 @@ var extraSOAQuestions = []ExamQuestion{
 			"Attach a second Internet Gateway.",
 			"Enable S3 Object Lock on the instance profile.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "By default ASGs evaluate only EC2 status checks; switching HealthCheckType to ELB replaces instances failing target-group application checks.",
+		CorrectIndex:      0,
+		Explanation:       "By default ASGs evaluate only EC2 status checks; switching HealthCheckType to ELB replaces instances failing target-group application checks.",
 		RelatedScenarioID: "m15-saa-asg-scale-and-tg-attach",
 	},
 	{
-		ID: "eq-soa-21", Track: "SOA-C02", Variant: 2, Domain: "Security",
+		ID: "eq-soa-21", Track: "SOA-C03", Variant: 2, Domain: "Security",
 		Stem: "A developer role has an inline Allow policy for s3:PutObject on dev-artifacts/*, yet every upload returns AccessDenied. The role has no explicit Deny and no SCP blocks it. What lesser-known IAM cap should you check next?",
 		Options: []string{
 			"Whether an IAM Permissions Boundary attached to the role excludes s3:PutObject.",
@@ -113,12 +110,12 @@ var extraSOAQuestions = []ExamQuestion{
 			"Whether CloudFront compression is enabled.",
 			"Whether Athena workgroup encryption is turned on.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "An attached Permissions Boundary defines the maximum effective permission set; actions outside the boundary are implicitly denied.",
+		CorrectIndex:      0,
+		Explanation:       "An attached Permissions Boundary defines the maximum effective permission set; actions outside the boundary are implicitly denied.",
 		RelatedScenarioID: "m5-soa-iam-permissions-boundary",
 	},
 	{
-		ID: "eq-soa-22", Track: "SOA-C02", Variant: 2, Domain: "Networking",
+		ID: "eq-soa-22", Track: "SOA-C03", Variant: 2, Domain: "Networking",
 		Stem: "Operators want to identify which Security Group or Network ACL dropped packets between two EC2 ENIs inside a VPC without installing tcpdump on every host. Which VPC feature records accepted and rejected flow tuples?",
 		Options: []string{
 			"VPC Flow Logs delivering metadata to CloudWatch Logs or Amazon S3.",
@@ -130,20 +127,19 @@ var extraSOAQuestions = []ExamQuestion{
 		Explanation:  "VPC Flow Logs capture source/destination IP, port, protocol, byte counts, and ACCEPT/REJECT action per ENI, subnet, or VPC.",
 	},
 	{
-		ID: "eq-soa-23", Track: "SOA-C02", Variant: 2, Domain: "Reliability",
-		Stem: "During a routine audit of AWS Backup, an operator sees vault prod-daily-vault and plan prod-daily-plan exist, yet zero recovery points have ever been created. What is the most likely missing resource?",
+		ID: "eq-soa-23", Track: "SOA-C03", Variant: 2, Domain: "Reliability",
+		Stem: "An Amazon RDS PostgreSQL database suffered accidental row deletions at 14:22 UTC. Automated backups are enabled with a 7-day retention period. How should CloudOps restore the database to 14:20 UTC with minimal data loss?",
 		Options: []string{
-			"A Backup Selection assigning target resource ARNs/tags and a valid backup IAM service role to the plan.",
-			"A Route 53 Alias record pointing to the vault.",
-			"A Lambda Function URL with AuthType=NONE.",
-			"A NAT Gateway attached to the backup vault.",
+			"Run RestoreDBInstanceToPointInTime targeting 14:20 UTC to launch a new DB instance, verify the data, and update the application endpoint.",
+			"Revert the DB subnet group to force a Multi-AZ failover.",
+			"Enable Performance Insights to replay deleted SQL statements.",
+			"Modify the DB parameter group to disable transaction logs.",
 		},
 		CorrectIndex: 0,
-		Explanation:  "Without a Backup Selection specifying resources (or tag filters) and IAM role, a Backup Plan executes against zero targets.",
-		RelatedScenarioID: "m15-soa-backup-vault-plan-selection",
+		Explanation:  "RDS Point-In-Time Recovery replays automated snapshots and archived transaction logs into a new DB instance at the exact target timestamp.",
 	},
 	{
-		ID: "eq-soa-24", Track: "SOA-C02", Variant: 2, Domain: "CostOptimization",
+		ID: "eq-soa-24", Track: "SOA-C03", Variant: 2, Domain: "CostOptimization",
 		Stem: "Finance wants automated email alerts whenever projected monthly AWS spend exceeds 85% of $1,500—before the end-of-month invoice arrives. Which tool should SysOps configure?",
 		Options: []string{
 			"AWS Budgets with a forecasted cost threshold notification at 85%.",
@@ -155,9 +151,9 @@ var extraSOAQuestions = []ExamQuestion{
 		Explanation:  "AWS Budgets supports both actual and forecasted spend thresholds with SNS/email notifications.",
 	},
 
-	// --- SOA-C02 Variant 3: Security, Resilience & Edge Cases (12) ---
+	// --- SOA-C03 Variant 3: Security, Resilience & Edge Cases (12) ---
 	{
-		ID: "eq-soa-25", Track: "SOA-C02", Variant: 3, Domain: "Operations",
+		ID: "eq-soa-25", Track: "SOA-C03", Variant: 3, Domain: "Operations",
 		Stem: "An EC2 Launch Template was updated to version 2 with a hardened AMI, yet newly launched instances from the Auto Scaling Group still use version 1. Why?",
 		Options: []string{
 			"The ASG pins LaunchTemplate.Version to '1' or '$Default' (and version 2 was not promoted to default).",
@@ -165,12 +161,12 @@ var extraSOAQuestions = []ExamQuestion{
 			"AMIs are cached permanently inside Route 53.",
 			"EBS volumes prevent AMI upgrades globally.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Point the ASG to '$Latest' or update the template's default version when pinned to '$Default' or an explicit version number.",
+		CorrectIndex:      0,
+		Explanation:       "Point the ASG to '$Latest' or update the template's default version when pinned to '$Default' or an explicit version number.",
 		RelatedScenarioID: "m15-soa-ec2-launch-template-version",
 	},
 	{
-		ID: "eq-soa-26", Track: "SOA-C02", Variant: 3, Domain: "Monitoring",
+		ID: "eq-soa-26", Track: "SOA-C03", Variant: 3, Domain: "Monitoring",
 		Stem: "An ALB backend suddenly spikes latency. You want to quickly aggregate the top 10 client IP addresses generating HTTP 502 responses across gigabytes of structured CloudWatch logs using an ad-hoc query syntax. Which tool should you use?",
 		Options: []string{
 			"CloudWatch Logs Insights (stats count() by client_ip | sort count desc | limit 10).",
@@ -182,7 +178,7 @@ var extraSOAQuestions = []ExamQuestion{
 		Explanation:  "CloudWatch Logs Insights executes fast distributed queries (filter/stats/sort/limit) across multiple log groups.",
 	},
 	{
-		ID: "eq-soa-27", Track: "SOA-C02", Variant: 3, Domain: "Reliability",
+		ID: "eq-soa-27", Track: "SOA-C03", Variant: 3, Domain: "Reliability",
 		Stem: "A CloudFormation stack update rolled back with UPDATE_ROLLBACK_FAILED after someone manually modified an IAM role referenced by the stack. What is the correct remediation?",
 		Options: []string{
 			"Run ContinueUpdateRollback (optionally skipping the stuck resource) and reconcile drift via DetectStackDrift.",
@@ -194,7 +190,7 @@ var extraSOAQuestions = []ExamQuestion{
 		Explanation:  "ContinueUpdateRollback restores the stack to a usable state (UPDATE_ROLLBACK_COMPLETE) so drift can be investigated and resolved safely.",
 	},
 	{
-		ID: "eq-soa-28", Track: "SOA-C02", Variant: 3, Domain: "Security",
+		ID: "eq-soa-28", Track: "SOA-C03", Variant: 3, Domain: "Security",
 		Stem: "A compliance team requires continuous automated remediation whenever an EC2 Security Group opens TCP/22 to 0.0.0.0/0. Which pair of AWS services handles detection and automated revocation?",
 		Options: []string{
 			"AWS Config managed rule (restricted-ssh) paired with Systems Manager Automation remediation.",
@@ -202,12 +198,12 @@ var extraSOAQuestions = []ExamQuestion{
 			"Amazon Polly paired with Route 53.",
 			"AWS CodeCommit paired with SES.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "AWS Config detects non-compliant SG ingress rules continuously and triggers SSM Automation runbooks to revoke port 22 automatically.",
+		CorrectIndex:      0,
+		Explanation:       "AWS Config detects non-compliant SG ingress rules continuously and triggers SSM Automation runbooks to revoke port 22 automatically.",
 		RelatedScenarioID: "m15-scs-config-recorder-compliance-rule",
 	},
 	{
-		ID: "eq-soa-29", Track: "SOA-C02", Variant: 3, Domain: "Operations",
+		ID: "eq-soa-29", Track: "SOA-C03", Variant: 3, Domain: "Operations",
 		Stem: "An EC2 instance in an Auto Scaling Group fails status check 'Instance Reachability Check' (1/2 checks passed). System status check is OK. What does this typically indicate?",
 		Options: []string{
 			"An issue inside the guest OS (kernel panic, corrupted /etc/fstab, exhausted memory, or stopped network interface) rather than AWS hypervisor hardware.",
@@ -219,7 +215,7 @@ var extraSOAQuestions = []ExamQuestion{
 		Explanation:  "System status checks monitor AWS underlying hardware; Instance status checks monitor guest OS networking and software health.",
 	},
 	{
-		ID: "eq-soa-30", Track: "SOA-C02", Variant: 3, Domain: "Networking",
+		ID: "eq-soa-30", Track: "SOA-C03", Variant: 3, Domain: "Networking",
 		Stem: "A Route 53 health check monitors https://api.example.com/healthz, but failover never triggers even though the database behind the API is down. Investigation shows the endpoint returns HTTP 200 with body '{\"db\":\"down\"}'. How do you fix detection?",
 		Options: []string{
 			"Configure a Route 53 string-matching health check or fix /healthz to return HTTP 503 when critical dependencies fail.",
@@ -231,7 +227,7 @@ var extraSOAQuestions = []ExamQuestion{
 		Explanation:  "Standard HTTP health checks treat any 2xx/3xx status as healthy; return 5xx on dependency failures or match expected healthy body strings.",
 	},
 	{
-		ID: "eq-soa-31", Track: "SOA-C02", Variant: 3, Domain: "Monitoring",
+		ID: "eq-soa-31", Track: "SOA-C03", Variant: 3, Domain: "Monitoring",
 		Stem: "An operations team receives flapping CloudWatch alarm emails every 2 minutes because a single CPU spike briefly crosses 80%. How do you eliminate false-positive noise while keeping real sustained incidents alerted?",
 		Options: []string{
 			"Configure EvaluationPeriods=5 and DatapointsToAlarm=3 (M-out-of-N evaluation) instead of 1-out-of-1.",
@@ -239,12 +235,12 @@ var extraSOAQuestions = []ExamQuestion{
 			"Delete the SNS subscription permanently.",
 			"Change alarm statistic from Average to SampleCount.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "M-out-of-N evaluation prevents single-minute transient spikes from triggering pager alerts while catching sustained degradation.",
+		CorrectIndex:      0,
+		Explanation:       "M-out-of-N evaluation prevents single-minute transient spikes from triggering pager alerts while catching sustained degradation.",
 		RelatedScenarioID: "m15-soa-cloudwatch-metric-alarm",
 	},
 	{
-		ID: "eq-soa-32", Track: "SOA-C02", Variant: 3, Domain: "CostOptimization",
+		ID: "eq-soa-32", Track: "SOA-C03", Variant: 3, Domain: "CostOptimization",
 		Stem: "Dev and QA EC2 instances sit idle every night and weekend, accounting for 65% of their runtime bill. What is the simplest serverless automation to stop and start them automatically?",
 		Options: []string{
 			"Use Amazon EventBridge Scheduler cron rules (or Instance Scheduler) triggering Systems Manager Automation / Lambda StopInstances and StartInstances.",
@@ -252,25 +248,25 @@ var extraSOAQuestions = []ExamQuestion{
 			"Terminate and rebuild the VPC every morning.",
 			"Enable CloudTrail Multi-Region logging.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Scheduled start/stop automation eliminates off-hours compute charges while preserving EBS volumes and configurations.",
+		CorrectIndex:      0,
+		Explanation:       "Scheduled start/stop automation eliminates off-hours compute charges while preserving EBS volumes and configurations.",
 		RelatedScenarioID: "m15-dva-eventbridge-scheduler-cron",
 	},
 	{
-		ID: "eq-soa-33", Track: "SOA-C02", Variant: 3, Domain: "Security",
+		ID: "eq-soa-33", Track: "SOA-C03", Variant: 3, Domain: "Security",
 		Stem: "An auditor notices CloudTrail management events are visible for the last 90 days in Event History, but nothing older exists anywhere. How do you retain multi-year audit history with tamper protection?",
 		Options: []string{
 			"Create a multi-region CloudTrail trail delivering logs to a hardened S3 bucket with log file validation enabled and S3 Object Lock/retention.",
-			"Export Event History manually once per quarter via browser screenshots.",
+			"Query CloudTrail Event History via the console after 180 days.",
 			"Increase EC2 instance size.",
 			"Attach a NAT Gateway to CloudTrail.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "CloudTrail Event History retains only 90 days; a persistent trail writes continuously to S3 with SHA-256 digest file validation.",
+		CorrectIndex:      0,
+		Explanation:       "CloudTrail Event History retains only 90 days; a persistent trail writes continuously to S3 with SHA-256 digest file validation.",
 		RelatedScenarioID: "m15-scs-cloudtrail-logging-enabled",
 	},
 	{
-		ID: "eq-soa-34", Track: "SOA-C02", Variant: 3, Domain: "Operations",
+		ID: "eq-soa-34", Track: "SOA-C03", Variant: 3, Domain: "Operations",
 		Stem: "A SysOps engineer needs to execute a one-off diagnostic command (df -h && uptime) simultaneously across 50 tagged Linux EC2 instances without SSH keys or inbound ports. Which Systems Manager tool is built for this?",
 		Options: []string{
 			"SSM Run Command (AWS-RunShellScript document).",
@@ -282,7 +278,7 @@ var extraSOAQuestions = []ExamQuestion{
 		Explanation:  "SSM Run Command executes auditable shell scripts across fleets targeted by instance IDs or tags with stdout/stderr output captured.",
 	},
 	{
-		ID: "eq-soa-35", Track: "SOA-C02", Variant: 3, Domain: "Deployment",
+		ID: "eq-soa-35", Track: "SOA-C03", Variant: 3, Domain: "Deployment",
 		Stem: "An EC2 fleet runs behind an ALB and needs zero-downtime rolling updates without dropping in-flight HTTP requests. Which ALB target group attribute ensures existing connections finish before deregistered instances terminate?",
 		Options: []string{
 			"Deregistration delay (connection draining) timeout.",
@@ -294,7 +290,7 @@ var extraSOAQuestions = []ExamQuestion{
 		Explanation:  "Deregistration delay keeps deregistered targets draining in-flight requests for the configured window while stopping new connections.",
 	},
 	{
-		ID: "eq-soa-36", Track: "SOA-C02", Variant: 3, Domain: "Storage",
+		ID: "eq-soa-36", Track: "SOA-C03", Variant: 3, Domain: "Storage",
 		Stem: "An EBS volume backing a busy database shows 100% QueueLength saturation and elevated write latency, though disk space is only 40% used. What online operation resolves the bottleneck with zero downtime?",
 		Options: []string{
 			"Use EC2 ModifyVolume to increase provisioned IOPS/throughput (e.g., on gp3) without detaching or rebooting.",
@@ -306,9 +302,9 @@ var extraSOAQuestions = []ExamQuestion{
 		Explanation:  "EBS Elastic Volumes (ModifyVolume) allow live scaling of size, volume type, IOPS, and throughput without instance downtime.",
 	},
 
-	// --- SOA-C02 Variant 4: Advanced Troubleshooting & Multi-Account (12) ---
+	// --- SOA-C03 Variant 4: Advanced Troubleshooting & Multi-Account (12) ---
 	{
-		ID: "eq-soa-37", Track: "SOA-C02", Variant: 4, Domain: "Operations",
+		ID: "eq-soa-37", Track: "SOA-C03", Variant: 4, Domain: "Operations",
 		Stem: "A CloudFormation stack fails immediately with 'UnauthorizedOperation' when creating an IAM Role inside a member account even though the operator has PowerUserAccess. Why?",
 		Options: []string{
 			"PowerUserAccess excludes IAM/Organizations mutations; deploy via a CloudFormation Service Role (with iam:PassRole) or scoped IAM permissions.",
@@ -316,12 +312,12 @@ var extraSOAQuestions = []ExamQuestion{
 			"The template is missing a Route 53 Hosted Zone.",
 			"The S3 artifact bucket lacks static website hosting.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "PowerUserAccess omits iam:* actions; CloudFormation requires explicit IAM rights or an authorized execution service role passed via PassRole.",
+		CorrectIndex:      0,
+		Explanation:       "PowerUserAccess omits iam:* actions; CloudFormation requires explicit IAM rights or an authorized execution service role passed via PassRole.",
 		RelatedScenarioID: "m15-sap-cloudformation-stack-deploy",
 	},
 	{
-		ID: "eq-soa-38", Track: "SOA-C02", Variant: 4, Domain: "Networking",
+		ID: "eq-soa-38", Track: "SOA-C03", Variant: 4, Domain: "Networking",
 		Stem: "After applying a new subnet NACL rule number 50 allowing inbound TCP/443, a monitoring probe still fails connecting to an existing EC2 web server on TCP/80. Inspection shows rule 100 allows TCP/80 and rule 90 denies 0.0.0.0/0. Why is TCP/80 blocked?",
 		Options: []string{
 			"NACLs evaluate rules in ascending numerical order and stop on the first match; rule 90 DENY overrides rule 100 ALLOW.",
@@ -329,12 +325,12 @@ var extraSOAQuestions = []ExamQuestion{
 			"NACLs randomly load-balance between matching rules.",
 			"Rule 50 automatically disables rule 100.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "NACL evaluation is strictly lowest-rule-number-first; place Allow rules at lower numbers than broader Deny rules.",
+		CorrectIndex:      0,
+		Explanation:       "NACL evaluation is strictly lowest-rule-number-first; place Allow rules at lower numbers than broader Deny rules.",
 		RelatedScenarioID: "m16-ans-nacl-ephemeral-egress",
 	},
 	{
-		ID: "eq-soa-39", Track: "SOA-C02", Variant: 4, Domain: "Reliability",
+		ID: "eq-soa-39", Track: "SOA-C03", Variant: 4, Domain: "Reliability",
 		Stem: "An RDS PostgreSQL instance runs out of free storage space and enters storage-full state, halting writes. What prevents sudden outages caused by unexpected log or table growth?",
 		Options: []string{
 			"Enable RDS storage autoscaling with a sensible maximum storage threshold and configure a CloudWatch alarm on FreeStorageSpace.",
@@ -346,7 +342,7 @@ var extraSOAQuestions = []ExamQuestion{
 		Explanation:  "Storage autoscaling expands allocated storage automatically when free space drops below 10% for 5+ minutes.",
 	},
 	{
-		ID: "eq-soa-40", Track: "SOA-C02", Variant: 4, Domain: "Monitoring",
+		ID: "eq-soa-40", Track: "SOA-C03", Variant: 4, Domain: "Monitoring",
 		Stem: "A distributed microservices app experiences intermittent 500 errors only for 2% of checkout requests. CloudWatch logs show isolated messages without tying upstream API calls to downstream Lambda/DB latency. Which tool visualizes request graphs and faulty traces?",
 		Options: []string{
 			"AWS X-Ray with trace groups filtering fault = true and a service map.",
@@ -354,12 +350,12 @@ var extraSOAQuestions = []ExamQuestion{
 			"Amazon S3 Inventory.",
 			"AWS IAM Access Keys report.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "X-Ray correlates distributed trace segments across services and highlights faulted/throttled edges directly in the service map.",
+		CorrectIndex:      0,
+		Explanation:       "X-Ray correlates distributed trace segments across services and highlights faulted/throttled edges directly in the service map.",
 		RelatedScenarioID: "m15-dva-xray-trace-group",
 	},
 	{
-		ID: "eq-soa-41", Track: "SOA-C02", Variant: 4, Domain: "Security",
+		ID: "eq-soa-41", Track: "SOA-C03", Variant: 4, Domain: "Security",
 		Stem: "A fleet administrator needs to revoke a compromised EC2 IAM role session immediately without waiting for the temporary credentials to expire naturally. How do you invalidate all active tokens issued by that role?",
 		Options: []string{
 			"Attach an inline policy denying all actions conditioned on aws:TokenIssueTime being earlier than the current UTC timestamp.",
@@ -371,7 +367,7 @@ var extraSOAQuestions = []ExamQuestion{
 		Explanation:  "The AWSRevokeOlderSessions pattern adds an explicit Deny conditioned on aws:TokenIssueTime < current time, invalidating already-issued STS tokens.",
 	},
 	{
-		ID: "eq-soa-42", Track: "SOA-C02", Variant: 4, Domain: "Operations",
+		ID: "eq-soa-42", Track: "SOA-C03", Variant: 4, Domain: "Operations",
 		Stem: "Engineers accidentally delete critical production S3 objects by running aws s3 rm --recursive on the wrong prefix. Versioning is enabled on the bucket. How do you restore the objects quickly?",
 		Options: []string{
 			"Remove the S3 delete markers created by the rm command (or restore the previous version IDs).",
@@ -383,7 +379,7 @@ var extraSOAQuestions = []ExamQuestion{
 		Explanation:  "Deleting objects in a versioned bucket inserts delete markers rather than erasing versions; removing the delete markers restores the prior current versions.",
 	},
 	{
-		ID: "eq-soa-43", Track: "SOA-C02", Variant: 4, Domain: "CostOptimization",
+		ID: "eq-soa-43", Track: "SOA-C03", Variant: 4, Domain: "CostOptimization",
 		Stem: "An AWS account's NAT Gateway data-processing charges spike dramatically after an ECS cluster begins downloading multi-gigabyte ML datasets from S3 in the same region. What fixes the cost spike immediately?",
 		Options: []string{
 			"Create an S3 Gateway VPC Endpoint and associate it with the ECS subnet route tables so S3 traffic bypasses the NAT Gateway.",
@@ -391,12 +387,12 @@ var extraSOAQuestions = []ExamQuestion{
 			"Enable CloudFront Signed Cookies for ECS pulls.",
 			"Move the S3 bucket to another AWS region.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Gateway VPC Endpoints route regional S3 traffic directly inside AWS with zero hourly or per-GB data-processing charges.",
+		CorrectIndex:      0,
+		Explanation:       "Gateway VPC Endpoints route regional S3 traffic directly inside AWS with zero hourly or per-GB data-processing charges.",
 		RelatedScenarioID: "m1-private-s3-vpce",
 	},
 	{
-		ID: "eq-soa-44", Track: "SOA-C02", Variant: 4, Domain: "Monitoring",
+		ID: "eq-soa-44", Track: "SOA-C03", Variant: 4, Domain: "Monitoring",
 		Stem: "A CloudWatch Alarm monitors an SQS queue's ApproximateAgeOfOldestMessage, yet stays in INSUFFICIENT_DATA state even when the queue is empty. How should missing data points be treated for availability alarms?",
 		Options: []string{
 			"Set TreatMissingData to 'notBreaching' (or verify the metric namespace/QueueName dimension matches the exact queue).",
@@ -408,7 +404,7 @@ var extraSOAQuestions = []ExamQuestion{
 		Explanation:  "Idle resources emit sparse metrics; setting TreatMissingData=notBreaching prevents false INSUFFICIENT_DATA states while confirming exact metric dimensions.",
 	},
 	{
-		ID: "eq-soa-45", Track: "SOA-C02", Variant: 4, Domain: "Operations",
+		ID: "eq-soa-45", Track: "SOA-C03", Variant: 4, Domain: "Operations",
 		Stem: "A team deploys identical VPC stacks across 25 AWS accounts in 3 regions using one centralized CloudFormation template. Manually running CreateStack 75 times is error-prone. Which feature automates multi-account/multi-region rollouts?",
 		Options: []string{
 			"AWS CloudFormation StackSets integrated with AWS Organizations.",
@@ -420,20 +416,20 @@ var extraSOAQuestions = []ExamQuestion{
 		Explanation:  "StackSets automate creating, updating, and deleting stacks across target OUs, accounts, and regions with configurable concurrency and failure tolerance.",
 	},
 	{
-		ID: "eq-soa-46", Track: "SOA-C02", Variant: 4, Domain: "Reliability",
+		ID: "eq-soa-46", Track: "SOA-C03", Variant: 4, Domain: "Reliability",
 		Stem: "A Linux server mounted an Amazon EFS filesystem, and after a Security Group change all read/write calls hang indefinitely. Which inbound port must be restored on the EFS Mount Target Security Group?",
 		Options: []string{
 			"TCP port 2049 (NFSv4) from the client EC2 Security Group or subnet CIDR.",
-			"UDP port 53 (DNS) from 0.0.0.0/0.",
+			"TCP port 80 (HTTP) from the VPC CIDR block.",
 			"TCP port 3389 (RDP).",
-			"TCP port 25 (SMTP).",
+			"TCP port 443 (HTTPS) from the NAT Gateway EIP.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Amazon EFS communicates over NFSv4 on TCP/2049; blocked SG ingress on the mount target causes client mounts and I/O to hang.",
+		CorrectIndex:      0,
+		Explanation:       "Amazon EFS communicates over NFSv4 on TCP/2049; blocked SG ingress on the mount target causes client mounts and I/O to hang.",
 		RelatedScenarioID: "m15-saa-efs-mount-target-sg",
 	},
 	{
-		ID: "eq-soa-47", Track: "SOA-C02", Variant: 4, Domain: "Deployment",
+		ID: "eq-soa-47", Track: "SOA-C03", Variant: 4, Domain: "Deployment",
 		Stem: "An operations team uses CodeDeploy for in-place rolling deployments onto EC2 instances. One deployment hangs at 'BeforeInstall'. Which component on the EC2 instance should be checked first?",
 		Options: []string{
 			"The CodeDeploy Agent service status and /var/log/aws/codedeploy-agent/codedeploy-agent.log plus instance role S3 artifact read permissions.",
@@ -445,16 +441,16 @@ var extraSOAQuestions = []ExamQuestion{
 		Explanation:  "In-place CodeDeploy hooks execute via the local codedeploy-agent polling AWS and pulling revisions from S3 using the EC2 instance profile.",
 	},
 	{
-		ID: "eq-soa-48", Track: "SOA-C02", Variant: 4, Domain: "Security",
+		ID: "eq-soa-48", Track: "SOA-C03", Variant: 4, Domain: "Security",
 		Stem: "An internal audit flags a production RDS database using a KMS key whose automatic annual rotation is disabled. After enabling rotation on a customer-managed key, what must SysOps do for existing encrypted backups and snapshots?",
 		Options: []string{
 			"Nothing — KMS retains older backing key material automatically to decrypt pre-rotation data and snapshots transparently.",
 			"Re-encrypt every historical snapshot manually before the next hour.",
-			"Delete all previous snapshots to avoid corruption.",
+			"Disable automated backups and rely on manual AMI copies.",
 			"Rotate the RDS master username to match the key ID.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Automatic KMS rotation generates new backing key material annually while preserving prior versions for transparent decryption under the same key ARN.",
+		CorrectIndex:      0,
+		Explanation:       "Automatic KMS rotation generates new backing key material annually while preserving prior versions for transparent decryption under the same key ARN.",
 		RelatedScenarioID: "m15-scs-kms-alias-key-rotation",
 	},
 }

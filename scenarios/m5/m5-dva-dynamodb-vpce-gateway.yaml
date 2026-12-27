@@ -2,7 +2,7 @@ id: m5-dva-dynamodb-vpce-gateway
 title: Private DynamoDB Table Access via Gateway VPC Endpoint
 domain: Serverless
 difficulty: medium
-cert_tracks: [DVA-C02, SAA-C03]
+cert_tracks: [DVA-C03, SAA-C03]
 estimated_minutes: 15
 summary: Create a Gateway VPC Endpoint for DynamoDB attached to the private route table so workloads reach the Orders table privately.
 regions: [us-east-1]

@@ -300,9 +300,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, pr *gateway.
 			return true
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"HubArn":                 hs.HubArn,
-			"SubscribedAt":           hs.SubscribedAt,
-			"AutoEnableControls":     true,
+			"HubArn":                  hs.HubArn,
+			"SubscribedAt":            hs.SubscribedAt,
+			"AutoEnableControls":      true,
 			"ControlFindingGenerator": "SECURITY_CONTROL",
 		})
 		return true

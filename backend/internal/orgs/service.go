@@ -15,12 +15,12 @@ import (
 )
 
 var (
-	ErrAlreadyInOrg      = errors.New("AlreadyInOrganizationException: organization already exists")
-	ErrNotInOrg          = errors.New("AWSOrganizationsNotInUseException: no organization exists in this session")
-	ErrMgmtAccountOnly   = errors.New("AccessDeniedException: operation must be called from the management account")
-	ErrInvalidPolicyDoc  = errors.New("MalformedPolicyDocumentException: invalid SCP JSON document")
-	ErrEntityNotFound    = errors.New("TargetNotFoundException: organization entity not found")
-	ErrAwsManagedPolicy  = errors.New("PolicyChangesNotPermittedException: AWS-managed policy cannot be modified or deleted")
+	ErrAlreadyInOrg        = errors.New("AlreadyInOrganizationException: organization already exists")
+	ErrNotInOrg            = errors.New("AWSOrganizationsNotInUseException: no organization exists in this session")
+	ErrMgmtAccountOnly     = errors.New("AccessDeniedException: operation must be called from the management account")
+	ErrInvalidPolicyDoc    = errors.New("MalformedPolicyDocumentException: invalid SCP JSON document")
+	ErrEntityNotFound      = errors.New("TargetNotFoundException: organization entity not found")
+	ErrAwsManagedPolicy    = errors.New("PolicyChangesNotPermittedException: AWS-managed policy cannot be modified or deleted")
 	ErrOUNotEmpty          = errors.New("OrganizationalUnitNotEmptyException: OU still contains accounts or child OUs")
 	ErrInvalidParameters   = errors.New("InvalidInputException: missing required parameter")
 	ErrConstraintViolation = errors.New("ConstraintViolationException: cannot detach the last SCP from a target")

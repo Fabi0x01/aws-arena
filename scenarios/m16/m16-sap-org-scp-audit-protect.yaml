@@ -2,7 +2,7 @@ id: m16-sap-org-scp-audit-protect
 title: Protect Production Accounts from Audit Bucket Deletion via SCP
 domain: Governance
 difficulty: hard
-cert_tracks: [SAP-C02, SCS-C02]
+cert_tracks: [SAP-C03, SCS-C03]
 estimated_minutes: 20
 summary: Create the Workloads OU, attach an SCP denying s3:DeleteBucket, and move PaymentsProd under Workloads.
 regions: [us-east-1]

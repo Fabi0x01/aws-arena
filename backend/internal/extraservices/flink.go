@@ -42,15 +42,15 @@ func (s *Service) handleFlink(w http.ResponseWriter, r *http.Request, p *gateway
 		}
 		arn := fmt.Sprintf("arn:aws:kinesisanalytics:%s:%s:application/%s", reg, acct, name)
 		app := map[string]any{
-			"ApplicationARN":                  arn,
-			"ApplicationName":                 name,
-			"ApplicationDescription":          str("ApplicationDescription"),
-			"RuntimeEnvironment":              rt,
-			"ServiceExecutionRole":            str("ServiceExecutionRole"),
-			"ApplicationStatus":               "READY",
-			"ApplicationVersionId":            1,
-			"CreateTimestamp":                 now,
-			"LastUpdateTimestamp":             now,
+			"ApplicationARN":                      arn,
+			"ApplicationName":                     name,
+			"ApplicationDescription":              str("ApplicationDescription"),
+			"RuntimeEnvironment":                  rt,
+			"ServiceExecutionRole":                str("ServiceExecutionRole"),
+			"ApplicationStatus":                   "READY",
+			"ApplicationVersionId":                1,
+			"CreateTimestamp":                     now,
+			"LastUpdateTimestamp":                 now,
 			"ApplicationConfigurationDescription": req["ApplicationConfiguration"],
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, kindFlinkApp, name, app)

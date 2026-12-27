@@ -15,13 +15,13 @@ import (
 var secretRotationSteps = []string{"createSecret", "setSecret", "testSecret", "finishSecret"}
 
 type rotationSchedule struct {
-	SessionID   string
-	AccountID   string
-	Region      string
-	SecretID    string
-	LambdaARN   string
-	Interval    time.Duration
-	NextRun     time.Time
+	SessionID string
+	AccountID string
+	Region    string
+	SecretID  string
+	LambdaARN string
+	Interval  time.Duration
+	NextRun   time.Time
 }
 
 var (

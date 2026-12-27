@@ -2,7 +2,7 @@ id: m16-ans-tgw-blackhole-prod-isolation
 title: Block Sandbox CIDR on Production Transit Gateway Route Table
 domain: Networking
 difficulty: medium
-cert_tracks: [ANS-C01, SCS-C02]
+cert_tracks: [ANS-C01, SCS-C03]
 estimated_minutes: 15
 summary: Add a blackhole route for Sandbox CIDR 10.220.0.0/16 in the Transit Gateway route table to isolate Production.
 regions: [us-east-1]

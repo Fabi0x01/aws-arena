@@ -117,6 +117,9 @@ func TestBatchDockerLifecycleAndLogs(t *testing.T) {
 	if sp == nil || sp.Image != "alpine:3.19" {
 		t.Fatalf("expected Docker RunContainer with alpine:3.19, got %+v", sp)
 	}
+	if len(sp.CapDrop) != 1 || sp.CapDrop[0] != "ALL" || len(sp.SecurityOpt) == 0 || sp.PidsLimit <= 0 {
+		t.Fatalf("expected hardened Batch container spec, got CapDrop=%v SecurityOpt=%v PidsLimit=%d", sp.CapDrop, sp.SecurityOpt, sp.PidsLimit)
+	}
 	if !strings.Contains(strings.Join(sp.Env, ","), "AWS_BATCH_JOB_ID="+jid) {
 		t.Fatalf("expected AWS_BATCH_JOB_ID in container env, got %+v", sp.Env)
 	}

@@ -2,7 +2,7 @@ id: m15-dva-codecommit-repo-branch
 title: Create Release Branch in AWS CodeCommit Repository
 domain: Operations
 difficulty: easy
-cert_tracks: [DVA-C02]
+cert_tracks: [DVA-C03]
 estimated_minutes: 10
 summary: Cut a release-v1 branch from the initial commit in CodeCommit repository orders-svc.
 regions: [us-east-1]

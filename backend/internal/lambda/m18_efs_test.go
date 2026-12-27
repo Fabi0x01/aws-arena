@@ -33,11 +33,11 @@ func TestM18LambdaFileSystemConfigsValidationAndMount(t *testing.T) {
 
 	ec2Store := ec2cp.NewStore(st)
 	_ = ec2Store.Put(ctx, sid, acct, reg, "efs_mount_target", acct+"|"+reg+"|fsmt-1", map[string]any{
-		"OwnerId":      acct,
+		"OwnerId":       acct,
 		"MountTargetId": "fsmt-1",
-		"FileSystemId": fsID,
-		"VpcId":        "vpc-1",
-		"_region":      reg,
+		"FileSystemId":  fsID,
+		"VpcId":         "vpc-1",
+		"_region":       reg,
 	})
 
 	fake := dockerctl.NewFakeClient()

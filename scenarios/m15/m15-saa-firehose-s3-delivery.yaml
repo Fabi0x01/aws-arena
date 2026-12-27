@@ -2,7 +2,7 @@ id: m15-saa-firehose-s3-delivery
 title: Provision Kinesis Data Firehose Stream Delivering to S3
 domain: Serverless
 difficulty: medium
-cert_tracks: [SAA-C03, DVA-C02]
+cert_tracks: [SAA-C03, DVA-C03]
 estimated_minutes: 15
 summary: Create the clickstream-to-s3 Firehose delivery stream targeting the telemetry bucket.
 regions: [us-east-1]

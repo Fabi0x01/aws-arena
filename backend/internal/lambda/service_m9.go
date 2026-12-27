@@ -518,8 +518,8 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, p *gateway.
 		layers := make([]map[string]any, 0, len(list))
 		for _, lv := range list {
 			layers = append(layers, map[string]any{
-				"LayerName":              lv.LayerName,
-				"LayerArn":               lv.LayerArn,
+				"LayerName": lv.LayerName,
+				"LayerArn":  lv.LayerArn,
 				"LatestMatchingVersion": map[string]any{
 					"LayerVersionArn":    lv.LayerVersionArn,
 					"Version":            lv.Version,

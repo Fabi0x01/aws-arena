@@ -2,7 +2,7 @@ id: m15-dva-xray-trace-group
 title: Create AWS X-Ray Group to Isolate Failing Traces
 domain: Operations
 difficulty: easy
-cert_tracks: [DVA-C02, SOA-C02]
+cert_tracks: [DVA-C03, SOA-C03]
 estimated_minutes: 10
 summary: Create an X-Ray trace group named FaultyPayments filtering traces with fault = true.
 regions: [us-east-1]

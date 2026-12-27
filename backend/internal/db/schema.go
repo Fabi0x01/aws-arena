@@ -371,6 +371,7 @@ CREATE TABLE IF NOT EXISTS exam_attempts (
     mode TEXT NOT NULL,
     time_limit_minutes INTEGER NOT NULL,
     question_ids_json TEXT NOT NULL,
+    option_orders_json TEXT NOT NULL DEFAULT '{}',
     answers_json TEXT NOT NULL,
     status TEXT NOT NULL,
     score_percent REAL NOT NULL DEFAULT 0,

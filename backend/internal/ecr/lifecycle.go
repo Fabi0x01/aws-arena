@@ -34,11 +34,11 @@ type lifecycleAction struct {
 }
 
 type LifecyclePreviewResult struct {
-	ImageTags          []string `json:"imageTags,omitempty"`
-	ImageDigest        string   `json:"imageDigest"`
-	ImagePushedAt      float64  `json:"imagePushedAt"`
-	Action             lifecycleAction `json:"action"`
-	AppliedRulePriority int     `json:"appliedRulePriority"`
+	ImageTags           []string        `json:"imageTags,omitempty"`
+	ImageDigest         string          `json:"imageDigest"`
+	ImagePushedAt       float64         `json:"imagePushedAt"`
+	Action              lifecycleAction `json:"action"`
+	AppliedRulePriority int             `json:"appliedRulePriority"`
 }
 
 // EvaluateLifecyclePolicy evaluates a repository's lifecycle policy JSON against its images

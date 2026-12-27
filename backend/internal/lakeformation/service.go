@@ -35,10 +35,10 @@ type PrincipalPermissions struct {
 }
 
 type DataLakeSettings struct {
-	DataLakeAdmins                []Principal            `json:"DataLakeAdmins"`
+	DataLakeAdmins                   []Principal            `json:"DataLakeAdmins"`
 	CreateDatabaseDefaultPermissions []PrincipalPermissions `json:"CreateDatabaseDefaultPermissions"`
 	CreateTableDefaultPermissions    []PrincipalPermissions `json:"CreateTableDefaultPermissions"`
-	AllowExternalDataFiltering    bool                   `json:"AllowExternalDataFiltering"`
+	AllowExternalDataFiltering       bool                   `json:"AllowExternalDataFiltering"`
 }
 
 type ResourceInfo struct {
@@ -63,9 +63,9 @@ type LFTag struct {
 }
 
 type ResourceTagAssoc struct {
-	ResourceKey string  `json:"ResourceKey"`
+	ResourceKey string         `json:"ResourceKey"`
 	Resource    map[string]any `json:"Resource"`
-	LFTags      []LFTag `json:"LFTags"`
+	LFTags      []LFTag        `json:"LFTags"`
 }
 
 type Service struct {
@@ -325,7 +325,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DescribeResource":
-		var req struct{ ResourceArn string `json:"ResourceArn"` }
+		var req struct {
+			ResourceArn string `json:"ResourceArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var info ResourceInfo
 		if !s.get(ctx, sid, acct, reg, kindResource, req.ResourceArn, &info) {
@@ -336,7 +338,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DeregisterResource":
-		var req struct{ ResourceArn string `json:"ResourceArn"` }
+		var req struct {
+			ResourceArn string `json:"ResourceArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		s.del(ctx, sid, acct, reg, kindResource, req.ResourceArn)
 		writeJSON(w, 200, map[string]any{})
@@ -419,7 +423,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "GetLFTag":
-		var req struct{ TagKey string `json:"TagKey"` }
+		var req struct {
+			TagKey string `json:"TagKey"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var tag LFTag
 		if !s.get(ctx, sid, acct, reg, kindTag, req.TagKey, &tag) {
@@ -447,7 +453,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DeleteLFTag":
-		var req struct{ TagKey string `json:"TagKey"` }
+		var req struct {
+			TagKey string `json:"TagKey"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		s.del(ctx, sid, acct, reg, kindTag, req.TagKey)
 		writeJSON(w, 200, map[string]any{})

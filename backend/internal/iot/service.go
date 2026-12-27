@@ -540,10 +540,10 @@ func (s *Service) handleControl(w http.ResponseWriter, r *http.Request, p *gatew
 	case "CreateTopicRule", "ReplaceTopicRule":
 		name := lastPathSegment(path, "/rules/")
 		var req struct {
-			SQL             string           `json:"sql"`
-			Description     string           `json:"description"`
-			Actions         []map[string]any `json:"actions"`
-			RuleDisabled    bool             `json:"ruleDisabled"`
+			SQL              string           `json:"sql"`
+			Description      string           `json:"description"`
+			Actions          []map[string]any `json:"actions"`
+			RuleDisabled     bool             `json:"ruleDisabled"`
 			TopicRulePayload struct {
 				SQL          string           `json:"sql"`
 				Description  string           `json:"description"`

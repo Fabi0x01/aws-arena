@@ -2,7 +2,7 @@ id: m4-ecs-alb-task-health
 title: ECS Task Behind ALB IP Target Group
 domain: Containers
 difficulty: medium
-cert_tracks: [SAA-C03, SOA-C02]
+cert_tracks: [SAA-C03, SOA-C03]
 estimated_minutes: 15
 summary: Fix an unhealthy ECS Fargate service behind an Application Load Balancer by opening TCP/80 on the task security group.
 regions:

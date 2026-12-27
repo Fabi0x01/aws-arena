@@ -1021,9 +1021,6 @@ services:
       - { name: SetRepositoryPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
       - { name: GetRepositoryPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteRepositoryPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
-      - { name: PutLifecyclePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
-      - { name: GetLifecyclePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteLifecyclePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: PutImageTagMutability, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: PutImageScanningConfiguration, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: StartImageScan, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }

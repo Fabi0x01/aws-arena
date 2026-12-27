@@ -64,15 +64,15 @@ type ebConnection struct {
 }
 
 type ebAPIDestination struct {
-	ApiDestinationArn              string  `json:"ApiDestinationArn"`
-	Name                           string  `json:"Name"`
-	Description                    string  `json:"Description,omitempty"`
-	ConnectionArn                  string  `json:"ConnectionArn"`
-	InvocationEndpoint             string  `json:"InvocationEndpoint"`
-	HttpMethod                     string  `json:"HttpMethod"`
-	InvocationRateLimitPerSecond   int     `json:"InvocationRateLimitPerSecond,omitempty"`
-	ApiDestinationState            string  `json:"ApiDestinationState"`
-	CreationTime                   float64 `json:"CreationTime"`
+	ApiDestinationArn            string  `json:"ApiDestinationArn"`
+	Name                         string  `json:"Name"`
+	Description                  string  `json:"Description,omitempty"`
+	ConnectionArn                string  `json:"ConnectionArn"`
+	InvocationEndpoint           string  `json:"InvocationEndpoint"`
+	HttpMethod                   string  `json:"HttpMethod"`
+	InvocationRateLimitPerSecond int     `json:"InvocationRateLimitPerSecond,omitempty"`
+	ApiDestinationState          string  `json:"ApiDestinationState"`
+	CreationTime                 float64 `json:"CreationTime"`
 }
 
 type ebExtrasHandler struct {

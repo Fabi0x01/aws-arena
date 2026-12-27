@@ -20,6 +20,13 @@ var (
 	tfDangerousFn  = regexp.MustCompile(`(?i)\b(file|filebase64|filebase64sha256|filebase64sha512|fileexists|fileset|filemd5|filesha1|filesha256|filesha512|templatefile|template_dir|abspath|pathexpand)\s*\(`)
 	tfTerraformBlk = regexp.MustCompile(`(?is)\bterraform\s*\{`)
 	tfHeredocStart = regexp.MustCompile(`^<<-?([A-Za-z_][A-Za-z0-9_]*)\r?\n`)
+	tfFileAttrRe   = regexp.MustCompile(`(?i)\bsource_code_file\s*=`)
+	tfResFileAttr  = map[string]*regexp.Regexp{
+		"aws_s3_object":            regexp.MustCompile(`(?i)\bsource\s*=`),
+		"aws_s3_bucket_object":     regexp.MustCompile(`(?i)\bsource\s*=`),
+		"aws_lambda_function":      regexp.MustCompile(`(?i)\bfilename\s*=`),
+		"aws_lambda_layer_version": regexp.MustCompile(`(?i)\bfilename\s*=`),
+	}
 )
 
 // stripHCLCommentsAndHeredocs removes #..., //... and /*...*/ comments outside strings,
@@ -186,6 +193,9 @@ func ValidateTerraformHCL(hcl string) error {
 	if m := tfDangerousFn.FindStringSubmatch(stripped); len(m) >= 2 {
 		return fmt.Errorf("forbidden Terraform filesystem function %q", strings.ToLower(m[1]))
 	}
+	if tfFileAttrRe.MatchString(stripped) {
+		return fmt.Errorf("forbidden Terraform host-file attribute \"source_code_file\"")
+	}
 	for _, body := range heredocs {
 		if err := validateHeredocTemplates(body); err != nil {
 			return err
@@ -200,6 +210,8 @@ func ValidateTerraformHCL(hcl string) error {
 	depth := 0
 	inStr := false
 	blockStart := 0
+	curResType := ""
+	curResBodyStart := 0
 	for i := 0; i < len(stripped); i++ {
 		c := stripped[i]
 		if inStr {
@@ -223,11 +235,16 @@ func ValidateTerraformHCL(hcl string) error {
 				}
 				kind := m[1]
 				lbl1 := m[2]
+				curResType = ""
 				switch kind {
 				case "variable", "locals", "output":
 				case "resource", "data":
 					if !strings.HasPrefix(lbl1, "aws_") {
 						return fmt.Errorf("forbidden Terraform %s type %q (only aws_* allowed)", kind, lbl1)
+					}
+					if kind == "resource" {
+						curResType = strings.ToLower(lbl1)
+						curResBodyStart = i + 1
 					}
 				default:
 					return fmt.Errorf("forbidden top-level Terraform block %q", kind)
@@ -237,6 +254,10 @@ func ValidateTerraformHCL(hcl string) error {
 		} else if c == '}' && depth > 0 {
 			depth--
 			if depth == 0 {
+				if re, ok := tfResFileAttr[curResType]; ok && re.MatchString(stripped[curResBodyStart:i]) {
+					return fmt.Errorf("forbidden Terraform host-file attribute in %s", curResType)
+				}
+				curResType = ""
 				blockStart = i + 1
 			}
 		}

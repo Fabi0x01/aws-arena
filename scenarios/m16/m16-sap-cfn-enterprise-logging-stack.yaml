@@ -2,7 +2,7 @@ id: m16-sap-cfn-enterprise-logging-stack
 title: Deploy Standardized Enterprise Logging Bucket via CloudFormation
 domain: Governance
 difficulty: easy
-cert_tracks: [SAP-C02, SOA-C02]
+cert_tracks: [SAP-C03, SOA-C03]
 estimated_minutes: 10
 summary: Deploy CloudFormation stack enterprise-logging-stack to provision S3 bucket arena-enterprise-logs-m16 declaratively.
 regions: [us-east-1]

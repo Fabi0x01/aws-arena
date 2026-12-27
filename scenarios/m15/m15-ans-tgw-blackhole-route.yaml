@@ -2,7 +2,7 @@ id: m15-ans-tgw-blackhole-route
 title: Isolate Quarantine CIDR with Transit Gateway Blackhole Route
 domain: Networking
 difficulty: medium
-cert_tracks: [ANS-C01, SCS-C02]
+cert_tracks: [ANS-C01, SCS-C03]
 estimated_minutes: 15
 summary: Add an explicit blackhole route on the Transit Gateway route table to drop traffic to 10.99.0.0/16.
 regions: [us-east-1]

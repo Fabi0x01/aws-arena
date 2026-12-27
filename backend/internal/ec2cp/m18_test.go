@@ -60,11 +60,11 @@ func TestM18RunInstancesFullLifecycleAndHooks(t *testing.T) {
 
 	// Launch template with v1 defaults.
 	ltID := extractXMLTag(callEC2(t, svc, caller, url.Values{
-		"Action":                               {"CreateLaunchTemplate"},
-		"LaunchTemplateName":                   {"m18-lt"},
-		"LaunchTemplateData.ImageId":           {"ami-arena-ubuntu2404"},
-		"LaunchTemplateData.InstanceType":      {"t3.small"},
-		"LaunchTemplateData.SecurityGroupId.1": {sg1},
+		"Action":                                     {"CreateLaunchTemplate"},
+		"LaunchTemplateName":                         {"m18-lt"},
+		"LaunchTemplateData.ImageId":                 {"ami-arena-ubuntu2404"},
+		"LaunchTemplateData.InstanceType":            {"t3.small"},
+		"LaunchTemplateData.SecurityGroupId.1":       {sg1},
 		"LaunchTemplateData.IamInstanceProfile.Name": {"lt-profile"},
 	}).Body.String(), "launchTemplateId")
 
@@ -86,18 +86,18 @@ func TestM18RunInstancesFullLifecycleAndHooks(t *testing.T) {
 
 	// RunInstances with omitted SubnetId (default VPC fallback), LaunchTemplate, override InstanceType, MinCount/MaxCount=2, BDM from snapshot, IamInstanceProfile.Name.
 	runRec := callEC2(t, svc, caller, url.Values{
-		"Action":                                     {"RunInstances"},
-		"LaunchTemplate.LaunchTemplateId":            {ltID},
-		"LaunchTemplate.Version":                     {"$Default"},
-		"InstanceType":                               {"t3.nano"},
-		"IamInstanceProfile.Name":                    {"override-profile"},
-		"MinCount":                                   {"1"},
-		"MaxCount":                                   {"2"},
-		"BlockDeviceMapping.1.DeviceName":            {"/dev/xvdf"},
-		"BlockDeviceMapping.1.Ebs.SnapshotId":        {snapID},
+		"Action":                                       {"RunInstances"},
+		"LaunchTemplate.LaunchTemplateId":              {ltID},
+		"LaunchTemplate.Version":                       {"$Default"},
+		"InstanceType":                                 {"t3.nano"},
+		"IamInstanceProfile.Name":                      {"override-profile"},
+		"MinCount":                                     {"1"},
+		"MaxCount":                                     {"2"},
+		"BlockDeviceMapping.1.DeviceName":              {"/dev/xvdf"},
+		"BlockDeviceMapping.1.Ebs.SnapshotId":          {snapID},
 		"BlockDeviceMapping.1.Ebs.DeleteOnTermination": {"true"},
-		"BlockDeviceMapping.2.DeviceName":            {"/dev/xvdg"},
-		"BlockDeviceMapping.2.Ebs.VolumeSize":        {"20"},
+		"BlockDeviceMapping.2.DeviceName":              {"/dev/xvdg"},
+		"BlockDeviceMapping.2.Ebs.VolumeSize":          {"20"},
 		"BlockDeviceMapping.2.Ebs.DeleteOnTermination": {"false"},
 	})
 	if runRec.Code != 200 {

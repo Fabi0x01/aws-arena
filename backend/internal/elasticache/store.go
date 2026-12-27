@@ -11,29 +11,29 @@ import (
 )
 
 type CacheCluster struct {
-	CacheClusterId         string   `json:"cache_cluster_id"`
-	ARN                    string   `json:"arn"`
-	Engine                 string   `json:"engine"`
-	EngineVersion          string   `json:"engine_version"`
-	CacheNodeType          string   `json:"cache_node_type"`
-	CacheClusterStatus     string   `json:"cache_cluster_status"`
-	NumCacheNodes          int      `json:"num_cache_nodes"`
-	Port                   int      `json:"port"`
-	EndpointAddress        string   `json:"endpoint_address"`
-	CacheSubnetGroupName   string   `json:"cache_subnet_group_name,omitempty"`
-	SecurityGroupIds       []string `json:"security_group_ids,omitempty"`
-	CacheParameterGroup    string   `json:"cache_parameter_group,omitempty"`
-	AuthToken              string   `json:"auth_token,omitempty"`
-	ReplicationGroupId     string   `json:"replication_group_id,omitempty"`
-	ReplicaOfIP            string   `json:"replica_of_ip,omitempty"`
-	ReplicaOfPort          int      `json:"replica_of_port,omitempty"`
-	VpcId                  string   `json:"vpc_id,omitempty"`
-	SubnetId               string   `json:"subnet_id,omitempty"`
-	PrivateIP              string   `json:"private_ip,omitempty"`
-	ContainerID            string   `json:"container_id,omitempty"`
-	CreatedAt              string   `json:"created_at"`
-	AccountID              string   `json:"account_id"`
-	Region                 string   `json:"region"`
+	CacheClusterId       string   `json:"cache_cluster_id"`
+	ARN                  string   `json:"arn"`
+	Engine               string   `json:"engine"`
+	EngineVersion        string   `json:"engine_version"`
+	CacheNodeType        string   `json:"cache_node_type"`
+	CacheClusterStatus   string   `json:"cache_cluster_status"`
+	NumCacheNodes        int      `json:"num_cache_nodes"`
+	Port                 int      `json:"port"`
+	EndpointAddress      string   `json:"endpoint_address"`
+	CacheSubnetGroupName string   `json:"cache_subnet_group_name,omitempty"`
+	SecurityGroupIds     []string `json:"security_group_ids,omitempty"`
+	CacheParameterGroup  string   `json:"cache_parameter_group,omitempty"`
+	AuthToken            string   `json:"auth_token,omitempty"`
+	ReplicationGroupId   string   `json:"replication_group_id,omitempty"`
+	ReplicaOfIP          string   `json:"replica_of_ip,omitempty"`
+	ReplicaOfPort        int      `json:"replica_of_port,omitempty"`
+	VpcId                string   `json:"vpc_id,omitempty"`
+	SubnetId             string   `json:"subnet_id,omitempty"`
+	PrivateIP            string   `json:"private_ip,omitempty"`
+	ContainerID          string   `json:"container_id,omitempty"`
+	CreatedAt            string   `json:"created_at"`
+	AccountID            string   `json:"account_id"`
+	Region               string   `json:"region"`
 }
 
 type ReplicationGroup struct {
@@ -53,10 +53,10 @@ type ReplicationGroup struct {
 }
 
 type Snapshot struct {
-	SnapshotName   string `json:"snapshot_name"`
-	ARN            string `json:"arn"`
-	CacheClusterId string `json:"cache_cluster_id"`
-	Engine         string `json:"engine"`
+	SnapshotName       string `json:"snapshot_name"`
+	ARN                string `json:"arn"`
+	CacheClusterId     string `json:"cache_cluster_id"`
+	Engine             string `json:"engine"`
 	SnapshotStatus     string `json:"snapshot_status"`
 	SnapshotDataBase64 string `json:"snapshot_data_b64,omitempty"`
 	CreatedAt          string `json:"created_at"`
@@ -71,8 +71,8 @@ type CacheSubnetGroup struct {
 }
 
 type CacheParameterGroup struct {
-	CacheParameterGroupName   string `json:"cache_parameter_group_name"`
-	ARN                       string `json:"arn"`
+	CacheParameterGroupName   string            `json:"cache_parameter_group_name"`
+	ARN                       string            `json:"arn"`
 	CacheParameterGroupFamily string            `json:"cache_parameter_group_family"`
 	Description               string            `json:"description"`
 	Parameters                map[string]string `json:"parameters,omitempty"`

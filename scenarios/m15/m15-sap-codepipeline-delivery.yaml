@@ -2,7 +2,7 @@ id: m15-sap-codepipeline-delivery
 title: Assemble Automated CodePipeline Delivery Workflow
 domain: Governance
 difficulty: medium
-cert_tracks: [SAP-C02, DVA-C02]
+cert_tracks: [SAP-C03, DVA-C03]
 estimated_minutes: 15
 summary: Create the orders-release-pipe CodePipeline connecting CodeCommit Source to CodeBuild Build.
 regions: [us-east-1]

@@ -2,7 +2,7 @@ id: m16-sap-iam-boundary-delegated-admin
 title: Cap Delegated Role Privileges with an IAM Permissions Boundary
 domain: Security
 difficulty: medium
-cert_tracks: [SAP-C02, SCS-C02]
+cert_tracks: [SAP-C03, SCS-C03]
 estimated_minutes: 15
 summary: Attach AppTeamBoundary to DelegatedAppRole so it retains s3:PutObject access but cannot escalate via iam:CreateUser.
 regions: [us-east-1]

@@ -374,8 +374,8 @@ func TestEventBridgePatternMatchingAndTargetsAndSchedulerTeardown(t *testing.T) 
 			mu.Unlock()
 			return nil
 		},
-		ScheduleInterval: 20 * time.Millisecond,
-		AlarmInterval:    1 * time.Hour,
+		ScheduleInterval:    20 * time.Millisecond,
+		AlarmInterval:       1 * time.Hour,
 		MetricFlushInterval: 1 * time.Hour,
 		Now: func() time.Time {
 			clockMu.Lock()

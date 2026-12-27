@@ -2,7 +2,7 @@ id: m15-scs-kms-alias-key-rotation
 title: Enable Automatic Rotation and Alias on KMS Key
 domain: Security
 difficulty: easy
-cert_tracks: [SCS-C02, SAA-C03]
+cert_tracks: [SCS-C03, SAA-C03]
 estimated_minutes: 10
 summary: Create alias/prod-data and enable automatic annual key rotation on the customer-managed KMS key.
 regions: [us-east-1]

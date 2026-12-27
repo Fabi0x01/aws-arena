@@ -25,18 +25,18 @@ import (
 )
 
 type cwCompositeAlarm struct {
-	AlarmName          string   `json:"AlarmName"`
-	AlarmArn           string   `json:"AlarmArn"`
-	AlarmRule          string   `json:"AlarmRule"`
-	AlarmDescription   string   `json:"AlarmDescription,omitempty"`
-	StateValue         string   `json:"StateValue"`
-	StateReason        string   `json:"StateReason,omitempty"`
-	ActionsEnabled     bool     `json:"ActionsEnabled"`
-	AlarmActions       []string `json:"AlarmActions,omitempty"`
-	OKActions          []string `json:"OKActions,omitempty"`
-	SessionID          string   `json:"-"`
-	AccountID          string   `json:"-"`
-	Region             string   `json:"-"`
+	AlarmName        string   `json:"AlarmName"`
+	AlarmArn         string   `json:"AlarmArn"`
+	AlarmRule        string   `json:"AlarmRule"`
+	AlarmDescription string   `json:"AlarmDescription,omitempty"`
+	StateValue       string   `json:"StateValue"`
+	StateReason      string   `json:"StateReason,omitempty"`
+	ActionsEnabled   bool     `json:"ActionsEnabled"`
+	AlarmActions     []string `json:"AlarmActions,omitempty"`
+	OKActions        []string `json:"OKActions,omitempty"`
+	SessionID        string   `json:"-"`
+	AccountID        string   `json:"-"`
+	Region           string   `json:"-"`
 }
 
 type logsQueryRecord struct {

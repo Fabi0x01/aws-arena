@@ -10,15 +10,15 @@ type ControlDefinition struct {
 }
 
 type LandingZone struct {
-	Arn         string   `json:"arn"`
-	Version     string   `json:"version"`
-	Status      string   `json:"status"` // ACTIVE
-	RootID      string   `json:"root_id"`
-	SecurityOU  string   `json:"security_ou_id"`
-	SandboxOU   string   `json:"sandbox_ou_id"`
+	Arn          string   `json:"arn"`
+	Version      string   `json:"version"`
+	Status       string   `json:"status"` // ACTIVE
+	RootID       string   `json:"root_id"`
+	SecurityOU   string   `json:"security_ou_id"`
+	SandboxOU    string   `json:"sandbox_ou_id"`
 	CoreAccounts []string `json:"core_accounts"`
-	Regions     []string `json:"regions"`
-	UpdatedAt   string   `json:"updated_at"`
+	Regions      []string `json:"regions"`
+	UpdatedAt    string   `json:"updated_at"`
 }
 
 type EnabledControl struct {

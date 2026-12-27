@@ -25,30 +25,30 @@ type Reconciler struct {
 	store  *ec2cp.Store
 	cfg    Config
 
-	reconcileMu    sync.Mutex
-	mu             sync.RWMutex
-	stopped        map[string]bool
-	ingressTargets map[string]ingressEntry // key: sessionID|publicIP-or-dashed
-	routerByVPC    map[string]string       // key: sessionID|vpcID -> container name
-	ec2Containers  map[string]string       // key: sessionID|instanceID -> container ID
-	ec2Binds       map[string][]string     // key: sessionID|instanceID -> sorted mounted binds
-	extraSGMembers  func(ctx context.Context, sessionID, accountID string) map[string][]string
-	route53Resolver func(ctx context.Context, sessionID, accountID, vpcID string) []Route53Record
-	onFlowLog       func(ctx context.Context, sessionID, accountID, region, logGroup, line string)
+	reconcileMu          sync.Mutex
+	mu                   sync.RWMutex
+	stopped              map[string]bool
+	ingressTargets       map[string]ingressEntry // key: sessionID|publicIP-or-dashed
+	routerByVPC          map[string]string       // key: sessionID|vpcID -> container name
+	ec2Containers        map[string]string       // key: sessionID|instanceID -> container ID
+	ec2Binds             map[string][]string     // key: sessionID|instanceID -> sorted mounted binds
+	extraSGMembers       func(ctx context.Context, sessionID, accountID string) map[string][]string
+	route53Resolver      func(ctx context.Context, sessionID, accountID, vpcID string) []Route53Record
+	onFlowLog            func(ctx context.Context, sessionID, accountID, region, logGroup, line string)
 	tgwRoutesByVPC       map[string]map[string]bool   // key: sessionID|vpcID -> set of pushed CIDRs
 	tgwPolicyRulesByVPC  map[string]map[string]bool   // key: sessionID|vpcID -> set of policy-routed subnet CIDRs
 	tgwPolicyTablesByVPC map[string]map[int]bool      // key: sessionID|vpcID -> set of active policy routing table IDs (100+)
-	tgwAttIP            map[string]string            // key: sessionID|tgwID|attID -> stable 100.64.x.y IP
-	tgwSlot             map[string]int               // key: sessionID|tgwID -> stable slot (1..250)
-	tgwConnected        map[string]map[string]string // key: sessionID|tgwID -> routerName -> attID
-	tunnelTokens        map[string]string            // key: sessionID -> hex tunnel token
-	routerMgmtIP        map[string]string            // key: sessionID|vpcID -> aws-arena-mgmt IP
-	naclTablesByVPC     map[string]map[string]bool   // key: sessionID|vpcID -> set of active arena_nacl_* tables
-	efsDNSByVPC         map[string]bool              // key: sessionID|vpcID -> true if EFS DNS records were written
-	pcxSlot             map[string]int               // key: sessionID|pcxID -> stable slot (1..250)
-	pcxConnected        map[string]map[string]string // key: sessionID|pcxID -> routerName -> ip
-	pcxRoutesByVPC      map[string]map[string]bool   // key: sessionID|vpcID -> set of pushed peering CIDRs
-	postReconcile       func(ctx context.Context, sessionID string)
+	tgwAttIP             map[string]string            // key: sessionID|tgwID|attID -> stable 100.64.x.y IP
+	tgwSlot              map[string]int               // key: sessionID|tgwID -> stable slot (1..250)
+	tgwConnected         map[string]map[string]string // key: sessionID|tgwID -> routerName -> attID
+	tunnelTokens         map[string]string            // key: sessionID -> hex tunnel token
+	routerMgmtIP         map[string]string            // key: sessionID|vpcID -> aws-arena-mgmt IP
+	naclTablesByVPC      map[string]map[string]bool   // key: sessionID|vpcID -> set of active arena_nacl_* tables
+	efsDNSByVPC          map[string]bool              // key: sessionID|vpcID -> true if EFS DNS records were written
+	pcxSlot              map[string]int               // key: sessionID|pcxID -> stable slot (1..250)
+	pcxConnected         map[string]map[string]string // key: sessionID|pcxID -> routerName -> ip
+	pcxRoutesByVPC       map[string]map[string]bool   // key: sessionID|vpcID -> set of pushed peering CIDRs
+	postReconcile        func(ctx context.Context, sessionID string)
 }
 
 type ingressEntry struct {
@@ -59,27 +59,27 @@ type ingressEntry struct {
 
 func New(docker dockerctl.Client, store *ec2cp.Store, cfg Config) *Reconciler {
 	return &Reconciler{
-		docker:              docker,
-		store:               store,
-		cfg:                 cfg,
-		stopped:             make(map[string]bool),
-		ingressTargets:      make(map[string]ingressEntry),
-		routerByVPC:         make(map[string]string),
-		ec2Containers:       make(map[string]string),
-		ec2Binds:            make(map[string][]string),
+		docker:               docker,
+		store:                store,
+		cfg:                  cfg,
+		stopped:              make(map[string]bool),
+		ingressTargets:       make(map[string]ingressEntry),
+		routerByVPC:          make(map[string]string),
+		ec2Containers:        make(map[string]string),
+		ec2Binds:             make(map[string][]string),
 		tgwRoutesByVPC:       make(map[string]map[string]bool),
 		tgwPolicyRulesByVPC:  make(map[string]map[string]bool),
 		tgwPolicyTablesByVPC: make(map[string]map[int]bool),
-		tgwAttIP:            make(map[string]string),
-		tgwSlot:             make(map[string]int),
-		tgwConnected:        make(map[string]map[string]string),
-		tunnelTokens:        make(map[string]string),
-		routerMgmtIP:        make(map[string]string),
-		naclTablesByVPC:     make(map[string]map[string]bool),
-		efsDNSByVPC:         make(map[string]bool),
-		pcxSlot:             make(map[string]int),
-		pcxConnected:        make(map[string]map[string]string),
-		pcxRoutesByVPC:      make(map[string]map[string]bool),
+		tgwAttIP:             make(map[string]string),
+		tgwSlot:              make(map[string]int),
+		tgwConnected:         make(map[string]map[string]string),
+		tunnelTokens:         make(map[string]string),
+		routerMgmtIP:         make(map[string]string),
+		naclTablesByVPC:      make(map[string]map[string]bool),
+		efsDNSByVPC:          make(map[string]bool),
+		pcxSlot:              make(map[string]int),
+		pcxConnected:         make(map[string]map[string]string),
+		pcxRoutesByVPC:       make(map[string]map[string]bool),
 	}
 }
 

@@ -647,6 +647,14 @@ func evaluateM15ResourceAssert(ctx context.Context, sess *arena.Session, acctID 
 		return false, fmt.Sprintf("CloudFormation stack %s not in status %s", name, wantStatus), true
 
 	case "cw_alarm":
+		wantMetric := paramStr(spec.Params, "metric_name")
+		wantNS := paramStr(spec.Params, "namespace")
+		wantComp := paramStr(spec.Params, "comparison_operator")
+		wantThreshRaw, hasThresh := spec.Params["threshold"]
+		var wantThresh float64
+		if hasThresh {
+			_, _ = fmt.Sscanf(fmt.Sprint(wantThreshRaw), "%f", &wantThresh)
+		}
 		b, _ := json.Marshal(map[string]any{"AlarmNames": []string{name}})
 		hdrs := jsonCheckHeaders("GraniteServiceVersion20100801.DescribeAlarms", true)
 		hdrs["X-Amzn-Query-Mode"] = "true"
@@ -656,14 +664,31 @@ func evaluateM15ResourceAssert(ctx context.Context, sess *arena.Session, acctID 
 		}
 		var out struct {
 			MetricAlarms []struct {
-				AlarmName string `json:"AlarmName"`
+				AlarmName          string  `json:"AlarmName"`
+				MetricName         string  `json:"MetricName"`
+				Namespace          string  `json:"Namespace"`
+				Threshold          float64 `json:"Threshold"`
+				ComparisonOperator string  `json:"ComparisonOperator"`
 			} `json:"MetricAlarms"`
 		}
 		if code == 200 && json.Unmarshal([]byte(body), &out) == nil {
 			for _, a := range out.MetricAlarms {
-				if a.AlarmName == name {
-					return true, "CloudWatch alarm exists: " + name, true
+				if a.AlarmName != name {
+					continue
 				}
+				if wantMetric != "" && a.MetricName != wantMetric {
+					return false, fmt.Sprintf("alarm %s MetricName=%q want %q", name, a.MetricName, wantMetric), true
+				}
+				if wantNS != "" && a.Namespace != wantNS {
+					return false, fmt.Sprintf("alarm %s Namespace=%q want %q", name, a.Namespace, wantNS), true
+				}
+				if wantComp != "" && a.ComparisonOperator != wantComp {
+					return false, fmt.Sprintf("alarm %s ComparisonOperator=%q want %q", name, a.ComparisonOperator, wantComp), true
+				}
+				if hasThresh && a.Threshold != wantThresh {
+					return false, fmt.Sprintf("alarm %s Threshold=%v want %v", name, a.Threshold, wantThresh), true
+				}
+				return true, fmt.Sprintf("CloudWatch alarm %s matches configuration", name), true
 			}
 		}
 		return false, "CloudWatch alarm not found: " + name, true
@@ -845,15 +870,20 @@ func evaluateM15ResourceAssert(ctx context.Context, sess *arena.Session, acctID 
 
 	case "lambda_url":
 		fn := paramStr(spec.Params, "function_name")
+		wantAuth := paramStr(spec.Params, "auth_type")
 		code, body, err := doCall(ctx, sess, acctID, "lambda", http.MethodGet, "/2021-10-31/functions/"+url.PathEscape(fn)+"/url", nil, nil)
 		if err != nil {
 			return false, err.Error(), true
 		}
 		var out struct {
 			FunctionUrl string `json:"FunctionUrl"`
+			AuthType    string `json:"AuthType"`
 		}
 		if code == 200 && json.Unmarshal([]byte(body), &out) == nil && out.FunctionUrl != "" {
-			return true, "Lambda Function URL active: " + out.FunctionUrl, true
+			if wantAuth != "" && !strings.EqualFold(out.AuthType, wantAuth) {
+				return false, fmt.Sprintf("Lambda Function URL AuthType=%q, want %q", out.AuthType, wantAuth), true
+			}
+			return true, fmt.Sprintf("Lambda Function URL active (%s): %s", out.AuthType, out.FunctionUrl), true
 		}
 		return false, "Lambda Function URL missing for " + fn, true
 

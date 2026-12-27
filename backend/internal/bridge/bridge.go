@@ -110,10 +110,10 @@ type Manager struct {
 	sessionGen     map[string]uint64
 	keyGen         map[string]uint64
 	persistLocks   map[string]*sync.Mutex
-	s3Notifs       map[string]*s3NotifEntry   // key: sid|acct|reg|bucket
-	ebRules        map[string]*ebRule         // key: sid|acct|reg|bus|name
-	ebSchedules    map[string]*ebSchedule     // key: sid|acct|reg|group|name
-	snsSubs        map[string]*snsSubEntry    // key: sid|acct|reg|topicARN
+	s3Notifs       map[string]*s3NotifEntry     // key: sid|acct|reg|bucket
+	ebRules        map[string]*ebRule           // key: sid|acct|reg|bus|name
+	ebSchedules    map[string]*ebSchedule       // key: sid|acct|reg|group|name
+	snsSubs        map[string]*snsSubEntry      // key: sid|acct|reg|topicARN
 	cwComposites   map[string]*cwCompositeAlarm // key: sid|acct|reg|alarmName
 	ebExtras       *ebExtrasHandler
 	metricsBuf     map[string][]metricPoint   // key: sid|acct|reg|namespace
@@ -592,7 +592,7 @@ func (m *Manager) callGateway(ctx context.Context, sid, acct, reg, service, meth
 	if strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
 		req.Header.Set("X-Amz-Security-Token", caller.SessionToken)
 	}
-	gateway.SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, reg, service, m.now())
+	gateway.SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, reg, service, time.Now().UTC())
 	rr := httptest.NewRecorder()
 	m.gw.ServeHTTP(rr, req)
 	return rr.Code, rr.Body.Bytes(), nil

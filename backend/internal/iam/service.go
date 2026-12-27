@@ -71,8 +71,28 @@ func memberList(vals url.Values, prefix string) []string {
 
 func randToken(prefix string, n int) string {
 	b := make([]byte, n)
-	_, _ = rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		panic("crypto/rand failed: " + err.Error())
+	}
 	return prefix + strings.ToUpper(hex.EncodeToString(b))
+}
+
+// ValidatePolicyDoc enforces strict AWS IAM policy document validation:
+// at least one statement, case-sensitive Effect ("Allow" or "Deny"),
+// and a non-empty Action or NotAction.
+func ValidatePolicyDoc(doc PolicyDoc) error {
+	if len(doc.Statement) == 0 {
+		return fmt.Errorf("policy document must contain at least one statement")
+	}
+	for i, st := range doc.Statement {
+		if st.Effect != "Allow" && st.Effect != "Deny" {
+			return fmt.Errorf("statement %d has invalid Effect %q (must be \"Allow\" or \"Deny\")", i+1, st.Effect)
+		}
+		if len(st.Action) == 0 && len(st.NotAction) == 0 {
+			return fmt.Errorf("statement %d must specify Action or NotAction", i+1)
+		}
+	}
+	return nil
 }
 
 // ServeQuery handles IAM Query/XML requests. Takes primitives to avoid an import cycle with sts.
@@ -240,6 +260,10 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 				writeIAMError(w, http.StatusBadRequest, "MalformedPolicyDocument", err.Error())
 				return true
 			}
+			if err := ValidatePolicyDoc(trust); err != nil {
+				writeIAMError(w, http.StatusBadRequest, "MalformedPolicyDocument", err.Error())
+				return true
+			}
 		}
 		arn, err := s.store.CreateRole(ctx, sid, accountID, name, trust)
 		if err != nil {
@@ -381,6 +405,10 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 			writeIAMError(w, http.StatusBadRequest, "MalformedPolicyDocument", err.Error())
 			return true
 		}
+		if err := ValidatePolicyDoc(trust); err != nil {
+			writeIAMError(w, http.StatusBadRequest, "MalformedPolicyDocument", err.Error())
+			return true
+		}
 		if err := s.store.UpdateTrustPolicy(ctx, sid, arn, trust); err != nil {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
 			return true
@@ -393,6 +421,10 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		name := r.Form.Get("PolicyName")
 		var doc PolicyDoc
 		if err := json.Unmarshal([]byte(r.Form.Get("PolicyDocument")), &doc); err != nil {
+			writeIAMError(w, http.StatusBadRequest, "MalformedPolicyDocument", err.Error())
+			return true
+		}
+		if err := ValidatePolicyDoc(doc); err != nil {
 			writeIAMError(w, http.StatusBadRequest, "MalformedPolicyDocument", err.Error())
 			return true
 		}
@@ -584,6 +616,10 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 			writeIAMError(w, http.StatusBadRequest, "MalformedPolicyDocument", err.Error())
 			return true
 		}
+		if err := ValidatePolicyDoc(doc); err != nil {
+			writeIAMError(w, http.StatusBadRequest, "MalformedPolicyDocument", err.Error())
+			return true
+		}
 		if err := s.store.PutInlinePolicy(ctx, sid, uARN, r.Form.Get("PolicyName"), doc); err != nil {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
 			return true
@@ -665,6 +701,10 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		rARN := s.store.ResolveRoleARN(ctx, sid, accountID, r.Form.Get("RoleName"))
 		var doc PolicyDoc
 		if err := json.Unmarshal([]byte(r.Form.Get("PolicyDocument")), &doc); err != nil {
+			writeIAMError(w, http.StatusBadRequest, "MalformedPolicyDocument", err.Error())
+			return true
+		}
+		if err := ValidatePolicyDoc(doc); err != nil {
 			writeIAMError(w, http.StatusBadRequest, "MalformedPolicyDocument", err.Error())
 			return true
 		}

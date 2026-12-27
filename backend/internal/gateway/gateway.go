@@ -95,24 +95,24 @@ type ServiceHandler interface {
 }
 
 type Gateway struct {
-	cfg        Config
-	sm         *arena.SessionManager
-	stsSvc     *sts.Service
-	iamSvc     *iam.Service
-	iamStore   *iam.Store
-	eval       *iam.Evaluator
-	emu              *emulator.Manager
-	store            *db.Store
-	auditWriter      *AuditWriter
-	vpceLookup       func(vpceID string) *iam.PolicyDoc
-	vpceVpcLookup    func(ctx context.Context, sessionID, vpceID string) string
-	orgIDLookup      func(ctx context.Context, sessionID string) string
-	orgPathLookup    func(ctx context.Context, sessionID, accountID string) string
-	tunnelTokenFn    func(sessionID string) string
-	scpLookup        func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
-	rcpLookup        func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
-	accountValidator func(ctx context.Context, sessionID, accountID string) bool
-	athenaAccessCheck func(ctx context.Context, sid, acct, reg, principalARN, dbName, tableName string) (bool, string)
+	cfg                   Config
+	sm                    *arena.SessionManager
+	stsSvc                *sts.Service
+	iamSvc                *iam.Service
+	iamStore              *iam.Store
+	eval                  *iam.Evaluator
+	emu                   *emulator.Manager
+	store                 *db.Store
+	auditWriter           *AuditWriter
+	vpceLookup            func(vpceID string) *iam.PolicyDoc
+	vpceVpcLookup         func(ctx context.Context, sessionID, vpceID string) string
+	orgIDLookup           func(ctx context.Context, sessionID string) string
+	orgPathLookup         func(ctx context.Context, sessionID, accountID string) string
+	tunnelTokenFn         func(sessionID string) string
+	scpLookup             func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
+	rcpLookup             func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
+	accountValidator      func(ctx context.Context, sessionID, accountID string) bool
+	athenaAccessCheck     func(ctx context.Context, sid, acct, reg, principalARN, dbName, tableName string) (bool, string)
 	postResponseHook      PostResponseHook
 	postResponseHooks     []PostResponseHook
 	postResponseHooksFull []PostResponseHookFull
@@ -688,14 +688,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					DenyReason: dec.Reason, MatchedSource: dec.MatchedSource,
 				})
 				encPayload, _ := json.Marshal(map[string]any{
-					"allowed":  false,
-					"account":  caller.AccountID,
+					"allowed":   false,
+					"account":   caller.AccountID,
 					"principal": caller.PrincipalARN,
-					"action":   parsed.Action,
-					"resource": resARN,
-					"source":   dec.MatchedSource,
-					"reason":   dec.Reason,
-					"region":   parsed.Region,
+					"action":    parsed.Action,
+					"resource":  resARN,
+					"source":    dec.MatchedSource,
+					"reason":    dec.Reason,
+					"region":    parsed.Region,
 				})
 				errMsg := fmt.Sprintf("%s. Encoded authorization failure message: %s", dec.Reason, base64.StdEncoding.EncodeToString(encPayload))
 				writeServiceProtocolError(w, parsed.Service, parsed.Protocol, http.StatusForbidden, errCode, errMsg)

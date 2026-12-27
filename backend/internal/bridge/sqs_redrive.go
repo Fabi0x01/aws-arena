@@ -16,15 +16,15 @@ import (
 )
 
 type sqsMoveTask struct {
-	TaskHandle                      string `json:"TaskHandle"`
-	SourceArn                       string `json:"SourceArn"`
-	DestinationArn                  string `json:"DestinationArn"`
-	Status                          string `json:"Status"`
-	ApproximateNumberOfMessagesMoved int64 `json:"ApproximateNumberOfMessagesMoved"`
-	StartedTimestamp                int64  `json:"StartedTimestamp"`
-	SessionID                       string `json:"-"`
-	AccountID                       string `json:"-"`
-	Region                          string `json:"-"`
+	TaskHandle                       string `json:"TaskHandle"`
+	SourceArn                        string `json:"SourceArn"`
+	DestinationArn                   string `json:"DestinationArn"`
+	Status                           string `json:"Status"`
+	ApproximateNumberOfMessagesMoved int64  `json:"ApproximateNumberOfMessagesMoved"`
+	StartedTimestamp                 int64  `json:"StartedTimestamp"`
+	SessionID                        string `json:"-"`
+	AccountID                        string `json:"-"`
+	Region                           string `json:"-"`
 }
 
 type sqsRedriveHandler struct {

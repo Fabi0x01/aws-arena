@@ -2,7 +2,7 @@ id: m16-ans-route53-split-dns-multi-vpc
 title: Extend Private Hosted Zone DNS Resolution to Secondary Spoke VPC
 domain: Networking
 difficulty: medium
-cert_tracks: [ANS-C01, SAP-C02]
+cert_tracks: [ANS-C01, SAP-C03]
 estimated_minutes: 15
 summary: Associate the secondary spoke VPC with services.internal and publish the payments.services.internal A record.
 regions: [us-east-1]

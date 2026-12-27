@@ -26,33 +26,33 @@ const (
 
 // ReportDefinition models an AWS Cost and Usage Report (CUR) definition.
 type ReportDefinition struct {
-	ReportName                 string   `json:"ReportName"`
-	TimeUnit                   string   `json:"TimeUnit"`
-	Format                     string   `json:"Format"`
-	Compression                string   `json:"Compression"`
-	AdditionalSchemaElements   []string `json:"AdditionalSchemaElements,omitempty"`
-	S3Bucket                   string   `json:"S3Bucket"`
-	S3Prefix                   string   `json:"S3Prefix"`
-	S3Region                   string   `json:"S3Region"`
-	AdditionalArtifacts        []string `json:"AdditionalArtifacts,omitempty"`
-	RefreshClosedReports       bool     `json:"RefreshClosedReports,omitempty"`
-	ReportVersioning           string   `json:"ReportVersioning,omitempty"`
-	BillingViewArn             string   `json:"BillingViewArn,omitempty"`
+	ReportName               string   `json:"ReportName"`
+	TimeUnit                 string   `json:"TimeUnit"`
+	Format                   string   `json:"Format"`
+	Compression              string   `json:"Compression"`
+	AdditionalSchemaElements []string `json:"AdditionalSchemaElements,omitempty"`
+	S3Bucket                 string   `json:"S3Bucket"`
+	S3Prefix                 string   `json:"S3Prefix"`
+	S3Region                 string   `json:"S3Region"`
+	AdditionalArtifacts      []string `json:"AdditionalArtifacts,omitempty"`
+	RefreshClosedReports     bool     `json:"RefreshClosedReports,omitempty"`
+	ReportVersioning         string   `json:"ReportVersioning,omitempty"`
+	BillingViewArn           string   `json:"BillingViewArn,omitempty"`
 }
 
 // BudgetAction models an AWS Budgets action persisted in extra_services_resources.
 type BudgetAction struct {
-	ActionId            string            `json:"ActionId"`
-	BudgetName          string            `json:"BudgetName"`
-	NotificationType    string            `json:"NotificationType"`
-	ActionType          string            `json:"ActionType"`
-	ActionThreshold     map[string]any    `json:"ActionThreshold,omitempty"`
-	Definition          map[string]any    `json:"Definition,omitempty"`
-	ExecutionRoleArn    string            `json:"ExecutionRoleArn,omitempty"`
-	ApprovalModel       string            `json:"ApprovalModel,omitempty"`
-	Subscribers         []Subscriber      `json:"Subscribers,omitempty"`
-	Status              string            `json:"Status"`
-	LastExecutionResult string            `json:"LastExecutionResult,omitempty"`
+	ActionId            string         `json:"ActionId"`
+	BudgetName          string         `json:"BudgetName"`
+	NotificationType    string         `json:"NotificationType"`
+	ActionType          string         `json:"ActionType"`
+	ActionThreshold     map[string]any `json:"ActionThreshold,omitempty"`
+	Definition          map[string]any `json:"Definition,omitempty"`
+	ExecutionRoleArn    string         `json:"ExecutionRoleArn,omitempty"`
+	ApprovalModel       string         `json:"ApprovalModel,omitempty"`
+	Subscribers         []Subscriber   `json:"Subscribers,omitempty"`
+	Status              string         `json:"Status"`
+	LastExecutionResult string         `json:"LastExecutionResult,omitempty"`
 }
 
 // SetGateway attaches the internal AWS gateway so CUR delivery and cross-service calls work natively.

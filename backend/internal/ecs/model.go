@@ -88,16 +88,16 @@ type Volume struct {
 }
 
 type ContainerDefinition struct {
-	Name             string            `json:"name"`
-	Image            string            `json:"image"`
-	Cpu              int               `json:"cpu,omitempty"`
-	Memory           int               `json:"memory,omitempty"`
-	Essential        *bool             `json:"essential,omitempty"`
-	Command          []string          `json:"command,omitempty"`
-	EntryPoint       []string          `json:"entryPoint,omitempty"`
-	Environment      []KeyValuePair    `json:"environment,omitempty"`
-	Secrets          []Secret          `json:"secrets,omitempty"`
-	MountPoints      []MountPoint      `json:"mountPoints,omitempty"`
+	Name             string                `json:"name"`
+	Image            string                `json:"image"`
+	Cpu              int                   `json:"cpu,omitempty"`
+	Memory           int                   `json:"memory,omitempty"`
+	Essential        *bool                 `json:"essential,omitempty"`
+	Command          []string              `json:"command,omitempty"`
+	EntryPoint       []string              `json:"entryPoint,omitempty"`
+	Environment      []KeyValuePair        `json:"environment,omitempty"`
+	Secrets          []Secret              `json:"secrets,omitempty"`
+	MountPoints      []MountPoint          `json:"mountPoints,omitempty"`
 	PortMappings     []PortMapping         `json:"portMappings,omitempty"`
 	DependsOn        []ContainerDependency `json:"dependsOn,omitempty"`
 	LogConfiguration *LogConfiguration     `json:"logConfiguration,omitempty"`

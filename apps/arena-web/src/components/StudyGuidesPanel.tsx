@@ -22,7 +22,7 @@ import {
   type TrackGuide,
 } from "../api";
 
-const TRACKS = ["All", "SAA-C03", "SOA-C02", "DVA-C02", "SAP-C02", "SCS-C02", "ANS-C01"];
+const TRACKS = ["All", "SAA-C03", "SOA-C03", "DVA-C03", "SAP-C03", "SCS-C03", "ANS-C01"];
 
 interface StudyGuidesPanelProps {
   onLaunchScenario: (scenarioId: string) => void;

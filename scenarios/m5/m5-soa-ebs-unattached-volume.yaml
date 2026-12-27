@@ -2,7 +2,7 @@ id: m5-soa-ebs-unattached-volume
 title: Attach Missing EBS Data Volume to EC2 Instance
 domain: Compute
 difficulty: easy
-cert_tracks: [SOA-C02]
+cert_tracks: [SOA-C03]
 estimated_minutes: 10
 summary: Attach an available 10 GiB EBS volume to the running application EC2 instance at /dev/xvdf.
 regions: [us-east-1]

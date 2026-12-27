@@ -2,7 +2,7 @@ id: m2-cross-account-assume-role
 title: Cross-Account Audit Role Missing Read Permissions
 domain: Security
 difficulty: medium
-cert_tracks: [SAP-C02, SCS-C02, SAA-C03]
+cert_tracks: [SAP-C03, SCS-C03, SAA-C03]
 estimated_minutes: 15
 summary: Restore least-privilege S3 read permissions for a cross-account AuditReadRole in the Security member account.
 regions:

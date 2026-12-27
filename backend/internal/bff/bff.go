@@ -34,6 +34,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/heavydata"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/lambda"
+	"github.com/Fabi0x01/aws-arena/backend/internal/localguard"
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
 	"github.com/Fabi0x01/aws-arena/backend/internal/securityhub"
@@ -882,7 +883,7 @@ func (h *Handler) routes() {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"region": reg,
-			"vpcs": vpcs, "subnets": subnets, "route_tables": rtbs,
+			"vpcs":   vpcs, "subnets": subnets, "route_tables": rtbs,
 			"internet_gateways": igws, "nat_gateways": nats, "elastic_ips": eips,
 			"vpc_peerings": peerings, "security_groups": sgs, "network_acls": acls,
 			"vpc_endpoints": vpces, "flow_logs": flowLogs,
@@ -1835,6 +1836,9 @@ func (h *Handler) routes() {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !localguard.CheckConsoleBFF(w, r) {
+		return
+	}
 	// Stale-session guard: every request to <sid>.console.localhost MUST match active session.
 	sess := h.deps.Sessions.Active()
 	host := r.Host

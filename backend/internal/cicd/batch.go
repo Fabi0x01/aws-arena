@@ -797,6 +797,9 @@ func (s *BatchService) executeSingleContainer(ctx context.Context, sid, acct, re
 		Network:     netName,
 		CPUs:        vcpus,
 		MemoryBytes: int64(memMiB) << 20,
+		CapDrop:     []string{"ALL"},
+		SecurityOpt: []string{"no-new-privileges:true"},
+		PidsLimit:   256,
 		Labels: map[string]string{
 			"aws-arena.session":  sid,
 			"aws-arena.role":     "batch",

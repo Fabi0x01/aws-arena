@@ -2,7 +2,7 @@ id: m15-scs-cloudtrail-logging-enabled
 title: CloudTrail Management Trail Is Stopped
 domain: Security
 difficulty: easy
-cert_tracks: [SCS-C02, SOA-C02]
+cert_tracks: [SCS-C03, SOA-C03]
 estimated_minutes: 10
 summary: Re-enable logging on the org-audit-trail CloudTrail trail.
 regions: [us-east-1]

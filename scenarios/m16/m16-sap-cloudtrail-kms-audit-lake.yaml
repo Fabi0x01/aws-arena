@@ -2,7 +2,7 @@ id: m16-sap-cloudtrail-kms-audit-lake
 title: Harden Organization Audit Trail with S3 Block Public Access and KMS Rotation
 domain: Security
 difficulty: medium
-cert_tracks: [SAP-C02, SCS-C02]
+cert_tracks: [SAP-C03, SCS-C03]
 estimated_minutes: 15
 summary: Enable CloudTrail logging on org-audit-trail-m16, enable S3 Block Public Access, and turn on KMS key rotation.
 regions: [us-east-1]

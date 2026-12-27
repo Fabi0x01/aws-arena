@@ -444,14 +444,14 @@ func (s *Service) evaluateRule(ctx context.Context, sid, acct, reg string, rule 
 	for _, res := range results {
 		histID := fmt.Sprintf("%s|%s|%d", res.ResourceType, res.ResourceId, time.Now().UnixNano())
 		_ = s.put(ctx, sid, acct, reg, kindHistory, histID, map[string]any{
-			"version":                       "1.3",
-			"accountId":                     acct,
-			"configurationItemCaptureTime":  now,
-			"configurationItemStatus":       "OK",
-			"resourceType":                  res.ResourceType,
-			"resourceId":                    res.ResourceId,
-			"awsRegion":                     reg,
-			"configuration":                 map[string]any{"complianceType": res.ComplianceType, "configRuleName": rule.ConfigRuleName, "annotation": res.Annotation},
+			"version":                      "1.3",
+			"accountId":                    acct,
+			"configurationItemCaptureTime": now,
+			"configurationItemStatus":      "OK",
+			"resourceType":                 res.ResourceType,
+			"resourceId":                   res.ResourceId,
+			"awsRegion":                    reg,
+			"configuration":                map[string]any{"complianceType": res.ComplianceType, "configRuleName": rule.ConfigRuleName, "annotation": res.Annotation},
 		})
 	}
 	return eval
@@ -665,8 +665,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		writeJSON(w, 200, map[string]any{
 			"ComplianceSummary": map[string]any{
-				"CompliantResourceCount":    map[string]any{"CappedCount": comp, "CapExceeded": false},
-				"NonCompliantResourceCount": map[string]any{"CappedCount": nonComp, "CapExceeded": false},
+				"CompliantResourceCount":     map[string]any{"CappedCount": comp, "CapExceeded": false},
+				"NonCompliantResourceCount":  map[string]any{"CappedCount": nonComp, "CapExceeded": false},
 				"ComplianceSummaryTimestamp": float64(time.Now().UTC().Unix()),
 			},
 		})
@@ -769,11 +769,11 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		for _, rk := range req.ResourceKeys {
 			execID := fmt.Sprintf("%s|%s|%s", req.ConfigRuleName, rk.ResourceType, rk.ResourceId)
 			_ = s.put(ctx, sid, acct, reg, kindRemediationExec, execID, map[string]any{
-				"ConfigRuleName": req.ConfigRuleName,
-				"ResourceKey":    map[string]string{"resourceType": rk.ResourceType, "resourceId": rk.ResourceId},
-				"State":          "SUCCEEDED",
-				"StepDetails":    []map[string]any{{"Name": "RemediationStep", "State": "SUCCEEDED", "StartTime": now, "StopTime": now}},
-				"InvocationTime": now,
+				"ConfigRuleName":  req.ConfigRuleName,
+				"ResourceKey":     map[string]string{"resourceType": rk.ResourceType, "resourceId": rk.ResourceId},
+				"State":           "SUCCEEDED",
+				"StepDetails":     []map[string]any{{"Name": "RemediationStep", "State": "SUCCEEDED", "StartTime": now, "StopTime": now}},
+				"InvocationTime":  now,
 				"LastUpdatedTime": now,
 			})
 		}

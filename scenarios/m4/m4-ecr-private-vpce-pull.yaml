@@ -2,7 +2,7 @@ id: m4-ecr-private-vpce-pull
 title: ECR PrivateLink Pull & Repository Policy
 domain: Containers
 difficulty: medium
-cert_tracks: [SAA-C03, ANS-C01, SCS-C02]
+cert_tracks: [SAA-C03, ANS-C01, SCS-C03]
 estimated_minutes: 15
 summary: Restore private ECR image pull access by creating both ecr.api and ecr.dkr Interface VPC endpoints and removing an explicit-deny repository policy.
 regions:

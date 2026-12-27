@@ -1029,12 +1029,12 @@ func (s *Service) createResource(ctx context.Context, caller *sts.CallerIdentity
 	case "AWS::ElastiCache::CacheCluster":
 		cid := genName("ClusterId")
 		f := url.Values{
-			"Action":          {"CreateCacheCluster"},
-			"Version":         {"2015-02-02"},
-			"CacheClusterId":  {cid},
-			"Engine":          {firstNonEmpty(strProp(props, "Engine"), "redis")},
-			"CacheNodeType":   {firstNonEmpty(strProp(props, "CacheNodeType"), "cache.t3.micro")},
-			"NumCacheNodes":   {firstNonEmpty(strProp(props, "NumCacheNodes"), "1")},
+			"Action":         {"CreateCacheCluster"},
+			"Version":        {"2015-02-02"},
+			"CacheClusterId": {cid},
+			"Engine":         {firstNonEmpty(strProp(props, "Engine"), "redis")},
+			"CacheNodeType":  {firstNonEmpty(strProp(props, "CacheNodeType"), "cache.t3.micro")},
+			"NumCacheNodes":  {firstNonEmpty(strProp(props, "NumCacheNodes"), "1")},
 		}
 		code, body, err := s.callGW(ctx, caller, reg, "elasticache", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
 		if err != nil || code >= 400 {

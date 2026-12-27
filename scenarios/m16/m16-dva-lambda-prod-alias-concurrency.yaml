@@ -2,7 +2,7 @@ id: m16-dva-lambda-prod-alias-concurrency
 title: Configure Live Alias and Reserved Concurrency for Checkout Worker
 domain: Serverless
 difficulty: medium
-cert_tracks: [DVA-C02, SAA-C03]
+cert_tracks: [DVA-C03, SAA-C03]
 estimated_minutes: 15
 summary: Publish an immutable version of checkout-worker-m16, create alias live, and cap reserved concurrency at 5.
 regions: [us-east-1]

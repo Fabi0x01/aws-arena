@@ -2,7 +2,7 @@ id: m15-ans-route53-vpc-association
 title: Second Spoke VPC Missing Private Hosted Zone Association
 domain: Networking
 difficulty: medium
-cert_tracks: [ANS-C01, SAP-C02]
+cert_tracks: [ANS-C01, SAP-C03]
 estimated_minutes: 15
 summary: Associate the spoke VPC with the shared Route 53 private hosted zone to restore cross-VPC name resolution.
 regions: [us-east-1]

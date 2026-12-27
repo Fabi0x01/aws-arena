@@ -2,7 +2,7 @@ id: m15-saa-acm-route53-dns-validation
 title: Validate Pending ACM Certificate via Route 53 CNAME
 domain: Security
 difficulty: medium
-cert_tracks: [SAA-C03, SCS-C02]
+cert_tracks: [SAA-C03, SCS-C03]
 estimated_minutes: 15
 summary: Add the ACM DNS validation CNAME record into Route 53 so the TLS certificate transitions to ISSUED.
 regions: [us-east-1]

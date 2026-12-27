@@ -71,6 +71,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/iot"
 	"github.com/Fabi0x01/aws-arena/backend/internal/lakeformation"
 	"github.com/Fabi0x01/aws-arena/backend/internal/lambda"
+	"github.com/Fabi0x01/aws-arena/backend/internal/localguard"
 	"github.com/Fabi0x01/aws-arena/backend/internal/networkfirewall"
 	"github.com/Fabi0x01/aws-arena/backend/internal/observability"
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
@@ -2702,6 +2703,9 @@ func main() {
 		switch {
 		case strings.HasSuffix(host, ".console.localhost"):
 			if strings.HasPrefix(r.URL.Path, "/api/console/") {
+				if !localguard.CheckConsoleBFF(w, r) {
+					return
+				}
 				bffHandler.ServeHTTP(w, r)
 				return
 			}
@@ -2904,10 +2908,16 @@ func main() {
 				return
 			}
 			if strings.HasPrefix(r.URL.Path, "/git/") && ccSvc != nil {
+				if !localguard.CheckGitHTTP(w, r) {
+					return
+				}
 				ccSvc.GitHTTPHandler().ServeHTTP(w, r)
 				return
 			}
 			if strings.HasPrefix(r.URL.Path, "/api/arena/sessions/") && strings.HasSuffix(r.URL.Path, "/ses-inbox") && sesInbox != nil {
+				if !localguard.CheckPortalAPI(w, r) {
+					return
+				}
 				sid := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/arena/sessions/"), "/ses-inbox")
 				acct := ""
 				if sess := sm.Active(); sess != nil && sess.ID == sid {
@@ -2917,6 +2927,9 @@ func main() {
 				return
 			}
 			if r.Method == http.MethodGet && r.URL.Path == "/api/arena/ca.pem" {
+				if !localguard.CheckPortalAPI(w, r) {
+					return
+				}
 				w.Header().Set("Content-Type", "application/x-pem-file")
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write(caCertPEM)
@@ -3026,6 +3039,9 @@ func main() {
 
 	gwHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/git/") && ccSvc != nil {
+			if !localguard.CheckGitHTTP(w, r) {
+				return
+			}
 			ccSvc.GitHTTPHandler().ServeHTTP(w, r)
 			return
 		}
@@ -3333,288 +3349,288 @@ func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller fun
 			signSvc = mSvc
 			signReg = mReg
 		} else {
-		switch step.Service {
-		case "s3":
-			bucket := url.PathEscape(fmt.Sprint(step.Params["Bucket"]))
-			switch step.Action {
-			case "CreateBucket":
-				req, _ = http.NewRequestWithContext(ctx, http.MethodPut, "/"+bucket, http.NoBody)
-			case "PutBucketPolicy":
-				body = []byte(fmt.Sprint(step.Params["Policy"]))
-				req, _ = http.NewRequestWithContext(ctx, http.MethodPut, "/"+bucket+"?policy=", bytes.NewReader(body))
-				req.Header.Set("Content-Type", "application/json")
-			case "DeleteBucketPolicy":
-				req, _ = http.NewRequestWithContext(ctx, http.MethodDelete, "/"+bucket+"?policy=", http.NoBody)
-			case "PutBucketVersioning":
-				st := paramStr(step.Params, "Status")
-				if st == "" {
-					st = "Enabled"
+			switch step.Service {
+			case "s3":
+				bucket := url.PathEscape(fmt.Sprint(step.Params["Bucket"]))
+				switch step.Action {
+				case "CreateBucket":
+					req, _ = http.NewRequestWithContext(ctx, http.MethodPut, "/"+bucket, http.NoBody)
+				case "PutBucketPolicy":
+					body = []byte(fmt.Sprint(step.Params["Policy"]))
+					req, _ = http.NewRequestWithContext(ctx, http.MethodPut, "/"+bucket+"?policy=", bytes.NewReader(body))
+					req.Header.Set("Content-Type", "application/json")
+				case "DeleteBucketPolicy":
+					req, _ = http.NewRequestWithContext(ctx, http.MethodDelete, "/"+bucket+"?policy=", http.NoBody)
+				case "PutBucketVersioning":
+					st := paramStr(step.Params, "Status")
+					if st == "" {
+						st = "Enabled"
+					}
+					body = []byte(fmt.Sprintf(`<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>%s</Status></VersioningConfiguration>`, xmlEscapeStr(st)))
+					req, _ = http.NewRequestWithContext(ctx, http.MethodPut, "/"+bucket+"?versioning=", bytes.NewReader(body))
+					req.Header.Set("Content-Type", "application/xml")
+				case "PutPublicAccessBlock":
+					body = []byte(`<PublicAccessBlockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>true</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>`)
+					req, _ = http.NewRequestWithContext(ctx, http.MethodPut, "/"+bucket+"?publicAccessBlock=", bytes.NewReader(body))
+					req.Header.Set("Content-Type", "application/xml")
+				default:
+					return nil, fmt.Errorf("unsupported s3 action %q", step.Action)
 				}
-				body = []byte(fmt.Sprintf(`<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>%s</Status></VersioningConfiguration>`, xmlEscapeStr(st)))
-				req, _ = http.NewRequestWithContext(ctx, http.MethodPut, "/"+bucket+"?versioning=", bytes.NewReader(body))
-				req.Header.Set("Content-Type", "application/xml")
-			case "PutPublicAccessBlock":
-				body = []byte(`<PublicAccessBlockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>true</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>`)
-				req, _ = http.NewRequestWithContext(ctx, http.MethodPut, "/"+bucket+"?publicAccessBlock=", bytes.NewReader(body))
-				req.Header.Set("Content-Type", "application/xml")
-			default:
-				return nil, fmt.Errorf("unsupported s3 action %q", step.Action)
-			}
-		case "apigateway":
-			params := make(map[string]any, len(step.Params))
-			for k, v := range step.Params {
-				params[k] = v
-			}
-			method := http.MethodPost
-			path := "/restapis"
-			switch step.Action {
-			case "CreateRestApi":
-				path = "/restapis"
-			case "GetResources":
-				method = http.MethodGet
-				path = "/restapis/" + url.PathEscape(fmt.Sprint(params["restApiId"])) + "/resources"
-				params = nil
-			case "CreateResource":
-				apiID := fmt.Sprint(params["restApiId"])
-				parentID := fmt.Sprint(params["parentId"])
-				delete(params, "restApiId")
-				delete(params, "parentId")
-				path = "/restapis/" + url.PathEscape(apiID) + "/resources/" + url.PathEscape(parentID)
-			case "PutMethod":
-				method = http.MethodPut
-				apiID := fmt.Sprint(params["restApiId"])
-				resID := fmt.Sprint(params["resourceId"])
-				httpMethod := fmt.Sprint(params["httpMethod"])
-				delete(params, "restApiId")
-				delete(params, "resourceId")
-				delete(params, "httpMethod")
-				path = "/restapis/" + url.PathEscape(apiID) + "/resources/" + url.PathEscape(resID) + "/methods/" + url.PathEscape(httpMethod)
-			case "PutIntegration":
-				method = http.MethodPut
-				apiID := fmt.Sprint(params["restApiId"])
-				resID := fmt.Sprint(params["resourceId"])
-				httpMethod := fmt.Sprint(params["httpMethod"])
-				delete(params, "restApiId")
-				delete(params, "resourceId")
-				delete(params, "httpMethod")
-				path = "/restapis/" + url.PathEscape(apiID) + "/resources/" + url.PathEscape(resID) + "/methods/" + url.PathEscape(httpMethod) + "/integration"
-			case "CreateDeployment":
-				apiID := fmt.Sprint(params["restApiId"])
-				delete(params, "restApiId")
-				path = "/restapis/" + url.PathEscape(apiID) + "/deployments"
-			default:
-				return nil, fmt.Errorf("unsupported apigateway action %q", step.Action)
-			}
-			if params != nil {
+			case "apigateway":
+				params := make(map[string]any, len(step.Params))
+				for k, v := range step.Params {
+					params[k] = v
+				}
+				method := http.MethodPost
+				path := "/restapis"
+				switch step.Action {
+				case "CreateRestApi":
+					path = "/restapis"
+				case "GetResources":
+					method = http.MethodGet
+					path = "/restapis/" + url.PathEscape(fmt.Sprint(params["restApiId"])) + "/resources"
+					params = nil
+				case "CreateResource":
+					apiID := fmt.Sprint(params["restApiId"])
+					parentID := fmt.Sprint(params["parentId"])
+					delete(params, "restApiId")
+					delete(params, "parentId")
+					path = "/restapis/" + url.PathEscape(apiID) + "/resources/" + url.PathEscape(parentID)
+				case "PutMethod":
+					method = http.MethodPut
+					apiID := fmt.Sprint(params["restApiId"])
+					resID := fmt.Sprint(params["resourceId"])
+					httpMethod := fmt.Sprint(params["httpMethod"])
+					delete(params, "restApiId")
+					delete(params, "resourceId")
+					delete(params, "httpMethod")
+					path = "/restapis/" + url.PathEscape(apiID) + "/resources/" + url.PathEscape(resID) + "/methods/" + url.PathEscape(httpMethod)
+				case "PutIntegration":
+					method = http.MethodPut
+					apiID := fmt.Sprint(params["restApiId"])
+					resID := fmt.Sprint(params["resourceId"])
+					httpMethod := fmt.Sprint(params["httpMethod"])
+					delete(params, "restApiId")
+					delete(params, "resourceId")
+					delete(params, "httpMethod")
+					path = "/restapis/" + url.PathEscape(apiID) + "/resources/" + url.PathEscape(resID) + "/methods/" + url.PathEscape(httpMethod) + "/integration"
+				case "CreateDeployment":
+					apiID := fmt.Sprint(params["restApiId"])
+					delete(params, "restApiId")
+					path = "/restapis/" + url.PathEscape(apiID) + "/deployments"
+				default:
+					return nil, fmt.Errorf("unsupported apigateway action %q", step.Action)
+				}
+				if params != nil {
+					b, _ := json.Marshal(params)
+					body = b
+				}
+				req, _ = http.NewRequestWithContext(ctx, method, path, bytes.NewReader(body))
+				if len(body) > 0 {
+					req.Header.Set("Content-Type", "application/json")
+				}
+			case "kms":
+				b, _ := json.Marshal(step.Params)
+				body = b
+				req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+				req.Header.Set("X-Amz-Target", "TrentService."+step.Action)
+				req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+			case "organizations":
+				b, _ := json.Marshal(step.Params)
+				body = b
+				req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+				req.Header.Set("X-Amz-Target", "AWSOrganizationsV20161128."+step.Action)
+				req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+			case "controltower":
+				b, _ := json.Marshal(step.Params)
+				body = b
+				req, _ = http.NewRequestWithContext(ctx, http.MethodPost, controlTowerPath(step.Action), bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+			case "lambda":
+				params := make(map[string]any, len(step.Params))
+				for k, v := range step.Params {
+					params[k] = v
+				}
+				if codeText, ok := params["CodeText"].(string); ok && codeText != "" {
+					delete(params, "CodeText")
+					fname := "index.py"
+					if rt, ok := params["Runtime"].(string); ok && strings.HasPrefix(strings.ToLower(rt), "node") {
+						fname = "index.mjs"
+					} else if rt, ok := params["Runtime"].(string); ok && strings.HasPrefix(strings.ToLower(rt), "provided") {
+						fname = "bootstrap"
+					}
+					var buf bytes.Buffer
+					zw := zip.NewWriter(&buf)
+					if fw, err := zw.Create(fname); err == nil {
+						_, _ = fw.Write([]byte(codeText))
+					}
+					_ = zw.Close()
+					params["Code"] = map[string]any{"ZipFile": base64.StdEncoding.EncodeToString(buf.Bytes())}
+				}
+				vpcCfg := map[string]any{}
+				if sids, ok := params["SubnetIds"].(string); ok && sids != "" {
+					delete(params, "SubnetIds")
+					vpcCfg["SubnetIds"] = strings.Split(sids, ",")
+				}
+				if sgids, ok := params["SecurityGroupIds"].(string); ok && sgids != "" {
+					delete(params, "SecurityGroupIds")
+					vpcCfg["SecurityGroupIds"] = strings.Split(sgids, ",")
+				}
+				if len(vpcCfg) > 0 {
+					params["VpcConfig"] = vpcCfg
+				}
+				path := "/2015-03-31/functions"
+				method := http.MethodPost
+				switch step.Action {
+				case "CreateEventSourceMapping":
+					path = "/2015-03-31/event-source-mappings"
+				case "AddPermission":
+					fn := fmt.Sprint(params["FunctionName"])
+					delete(params, "FunctionName")
+					path = "/2015-03-31/functions/" + url.PathEscape(fn) + "/policy"
+				case "DeleteFunction":
+					method = http.MethodDelete
+					path = "/2015-03-31/functions/" + url.PathEscape(fmt.Sprint(params["FunctionName"]))
+				case "PublishVersion":
+					fn := fmt.Sprint(params["FunctionName"])
+					delete(params, "FunctionName")
+					path = "/2015-03-31/functions/" + url.PathEscape(fn) + "/versions"
+				case "CreateAlias":
+					fn := fmt.Sprint(params["FunctionName"])
+					delete(params, "FunctionName")
+					path = "/2015-03-31/functions/" + url.PathEscape(fn) + "/aliases"
+				case "PutFunctionConcurrency":
+					method = http.MethodPut
+					fn := fmt.Sprint(params["FunctionName"])
+					delete(params, "FunctionName")
+					path = "/2017-10-31/functions/" + url.PathEscape(fn) + "/concurrency"
+				case "CreateFunctionUrlConfig":
+					fn := fmt.Sprint(params["FunctionName"])
+					delete(params, "FunctionName")
+					path = "/2021-10-31/functions/" + url.PathEscape(fn) + "/url"
+				}
 				b, _ := json.Marshal(params)
 				body = b
-			}
-			req, _ = http.NewRequestWithContext(ctx, method, path, bytes.NewReader(body))
-			if len(body) > 0 {
+				req, _ = http.NewRequestWithContext(ctx, method, path, bytes.NewReader(body))
 				req.Header.Set("Content-Type", "application/json")
-			}
-		case "kms":
-			b, _ := json.Marshal(step.Params)
-			body = b
-			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
-			req.Header.Set("X-Amz-Target", "TrentService."+step.Action)
-			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
-		case "organizations":
-			b, _ := json.Marshal(step.Params)
-			body = b
-			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
-			req.Header.Set("X-Amz-Target", "AWSOrganizationsV20161128."+step.Action)
-			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
-		case "controltower":
-			b, _ := json.Marshal(step.Params)
-			body = b
-			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, controlTowerPath(step.Action), bytes.NewReader(body))
-			req.Header.Set("Content-Type", "application/json")
-		case "lambda":
-			params := make(map[string]any, len(step.Params))
-			for k, v := range step.Params {
-				params[k] = v
-			}
-			if codeText, ok := params["CodeText"].(string); ok && codeText != "" {
-				delete(params, "CodeText")
-				fname := "index.py"
-				if rt, ok := params["Runtime"].(string); ok && strings.HasPrefix(strings.ToLower(rt), "node") {
-					fname = "index.mjs"
-				} else if rt, ok := params["Runtime"].(string); ok && strings.HasPrefix(strings.ToLower(rt), "provided") {
-					fname = "bootstrap"
+			case "sqs":
+				b, _ := json.Marshal(step.Params)
+				body = b
+				req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+				req.Header.Set("X-Amz-Target", "AmazonSQS."+step.Action)
+				req.Header.Set("Content-Type", "application/x-amz-json-1.0")
+			case "dynamodb":
+				b, _ := json.Marshal(step.Params)
+				body = b
+				req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+				req.Header.Set("X-Amz-Target", "DynamoDB_20120810."+step.Action)
+				req.Header.Set("Content-Type", "application/x-amz-json-1.0")
+			case "kinesis":
+				b, _ := json.Marshal(step.Params)
+				body = b
+				req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+				req.Header.Set("X-Amz-Target", "Kinesis_20131202."+step.Action)
+				req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+			case "secretsmanager":
+				b, _ := json.Marshal(step.Params)
+				body = b
+				req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+				req.Header.Set("X-Amz-Target", "secretsmanager."+step.Action)
+				req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+			case "ssm":
+				b, _ := json.Marshal(step.Params)
+				body = b
+				req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+				req.Header.Set("X-Amz-Target", "AmazonSSM."+step.Action)
+				req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+			case "logs":
+				b, _ := json.Marshal(step.Params)
+				body = b
+				req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+				req.Header.Set("X-Amz-Target", "Logs_20140328."+step.Action)
+				req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+			case "events":
+				b, _ := json.Marshal(step.Params)
+				body = b
+				req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+				req.Header.Set("X-Amz-Target", "AWSEvents."+step.Action)
+				req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+			case "states":
+				b, _ := json.Marshal(step.Params)
+				body = b
+				req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+				req.Header.Set("X-Amz-Target", "AWSStepFunctions."+step.Action)
+				req.Header.Set("Content-Type", "application/x-amz-json-1.0")
+			case "cognito-idp":
+				b, _ := json.Marshal(step.Params)
+				body = b
+				req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+				req.Header.Set("X-Amz-Target", "AWSCognitoIdentityProviderService."+step.Action)
+				req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+			case "ecr":
+				b, _ := json.Marshal(step.Params)
+				body = b
+				req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+				req.Header.Set("X-Amz-Target", "AmazonEC2ContainerRegistry_V20150921."+step.Action)
+				req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+			case "ecs":
+				b, _ := json.Marshal(step.Params)
+				body = b
+				req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+				req.Header.Set("X-Amz-Target", "AmazonEC2ContainerServiceV20141113."+step.Action)
+				req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+			case "eks":
+				params := make(map[string]any, len(step.Params))
+				for k, v := range step.Params {
+					params[k] = v
 				}
-				var buf bytes.Buffer
-				zw := zip.NewWriter(&buf)
-				if fw, err := zw.Create(fname); err == nil {
-					_, _ = fw.Write([]byte(codeText))
+				method := http.MethodPost
+				path := "/clusters"
+				switch step.Action {
+				case "CreateCluster":
+					path = "/clusters"
+				case "DeleteCluster":
+					method = http.MethodDelete
+					path = "/clusters/" + url.PathEscape(fmt.Sprint(params["name"]))
+				case "CreateNodegroup":
+					cl := fmt.Sprint(params["clusterName"])
+					delete(params, "clusterName")
+					path = "/clusters/" + url.PathEscape(cl) + "/node-groups"
+				case "CreateAccessEntry":
+					cl := fmt.Sprint(params["clusterName"])
+					delete(params, "clusterName")
+					path = "/clusters/" + url.PathEscape(cl) + "/access-entries"
+				case "AssociateAccessPolicy":
+					cl := fmt.Sprint(params["clusterName"])
+					prin := fmt.Sprint(params["principalArn"])
+					delete(params, "clusterName")
+					delete(params, "principalArn")
+					path = "/clusters/" + url.PathEscape(cl) + "/access-entries/" + url.PathEscape(prin) + "/access-policies"
+				case "DeleteAccessEntry":
+					method = http.MethodDelete
+					cl := fmt.Sprint(params["clusterName"])
+					prin := fmt.Sprint(params["principalArn"])
+					path = "/clusters/" + url.PathEscape(cl) + "/access-entries/" + url.PathEscape(prin)
+				case "DisassociateAccessPolicy":
+					method = http.MethodDelete
+					cl := fmt.Sprint(params["clusterName"])
+					prin := fmt.Sprint(params["principalArn"])
+					pol := fmt.Sprint(params["policyArn"])
+					path = "/clusters/" + url.PathEscape(cl) + "/access-entries/" + url.PathEscape(prin) + "/access-policies/" + url.PathEscape(pol)
 				}
-				_ = zw.Close()
-				params["Code"] = map[string]any{"ZipFile": base64.StdEncoding.EncodeToString(buf.Bytes())}
+				b, _ := json.Marshal(params)
+				body = b
+				req, _ = http.NewRequestWithContext(ctx, method, path, bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+			default:
+				vals := url.Values{"Action": {step.Action}}
+				for k, v := range step.Params {
+					vals.Set(k, fmt.Sprint(v))
+				}
+				body = []byte(vals.Encode())
+				req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			}
-			vpcCfg := map[string]any{}
-			if sids, ok := params["SubnetIds"].(string); ok && sids != "" {
-				delete(params, "SubnetIds")
-				vpcCfg["SubnetIds"] = strings.Split(sids, ",")
-			}
-			if sgids, ok := params["SecurityGroupIds"].(string); ok && sgids != "" {
-				delete(params, "SecurityGroupIds")
-				vpcCfg["SecurityGroupIds"] = strings.Split(sgids, ",")
-			}
-			if len(vpcCfg) > 0 {
-				params["VpcConfig"] = vpcCfg
-			}
-			path := "/2015-03-31/functions"
-			method := http.MethodPost
-			switch step.Action {
-			case "CreateEventSourceMapping":
-				path = "/2015-03-31/event-source-mappings"
-			case "AddPermission":
-				fn := fmt.Sprint(params["FunctionName"])
-				delete(params, "FunctionName")
-				path = "/2015-03-31/functions/" + url.PathEscape(fn) + "/policy"
-			case "DeleteFunction":
-				method = http.MethodDelete
-				path = "/2015-03-31/functions/" + url.PathEscape(fmt.Sprint(params["FunctionName"]))
-			case "PublishVersion":
-				fn := fmt.Sprint(params["FunctionName"])
-				delete(params, "FunctionName")
-				path = "/2015-03-31/functions/" + url.PathEscape(fn) + "/versions"
-			case "CreateAlias":
-				fn := fmt.Sprint(params["FunctionName"])
-				delete(params, "FunctionName")
-				path = "/2015-03-31/functions/" + url.PathEscape(fn) + "/aliases"
-			case "PutFunctionConcurrency":
-				method = http.MethodPut
-				fn := fmt.Sprint(params["FunctionName"])
-				delete(params, "FunctionName")
-				path = "/2017-10-31/functions/" + url.PathEscape(fn) + "/concurrency"
-			case "CreateFunctionUrlConfig":
-				fn := fmt.Sprint(params["FunctionName"])
-				delete(params, "FunctionName")
-				path = "/2021-10-31/functions/" + url.PathEscape(fn) + "/url"
-			}
-			b, _ := json.Marshal(params)
-			body = b
-			req, _ = http.NewRequestWithContext(ctx, method, path, bytes.NewReader(body))
-			req.Header.Set("Content-Type", "application/json")
-		case "sqs":
-			b, _ := json.Marshal(step.Params)
-			body = b
-			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
-			req.Header.Set("X-Amz-Target", "AmazonSQS."+step.Action)
-			req.Header.Set("Content-Type", "application/x-amz-json-1.0")
-		case "dynamodb":
-			b, _ := json.Marshal(step.Params)
-			body = b
-			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
-			req.Header.Set("X-Amz-Target", "DynamoDB_20120810."+step.Action)
-			req.Header.Set("Content-Type", "application/x-amz-json-1.0")
-		case "kinesis":
-			b, _ := json.Marshal(step.Params)
-			body = b
-			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
-			req.Header.Set("X-Amz-Target", "Kinesis_20131202."+step.Action)
-			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
-		case "secretsmanager":
-			b, _ := json.Marshal(step.Params)
-			body = b
-			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
-			req.Header.Set("X-Amz-Target", "secretsmanager."+step.Action)
-			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
-		case "ssm":
-			b, _ := json.Marshal(step.Params)
-			body = b
-			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
-			req.Header.Set("X-Amz-Target", "AmazonSSM."+step.Action)
-			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
-		case "logs":
-			b, _ := json.Marshal(step.Params)
-			body = b
-			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
-			req.Header.Set("X-Amz-Target", "Logs_20140328."+step.Action)
-			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
-		case "events":
-			b, _ := json.Marshal(step.Params)
-			body = b
-			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
-			req.Header.Set("X-Amz-Target", "AWSEvents."+step.Action)
-			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
-		case "states":
-			b, _ := json.Marshal(step.Params)
-			body = b
-			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
-			req.Header.Set("X-Amz-Target", "AWSStepFunctions."+step.Action)
-			req.Header.Set("Content-Type", "application/x-amz-json-1.0")
-		case "cognito-idp":
-			b, _ := json.Marshal(step.Params)
-			body = b
-			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
-			req.Header.Set("X-Amz-Target", "AWSCognitoIdentityProviderService."+step.Action)
-			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
-		case "ecr":
-			b, _ := json.Marshal(step.Params)
-			body = b
-			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
-			req.Header.Set("X-Amz-Target", "AmazonEC2ContainerRegistry_V20150921."+step.Action)
-			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
-		case "ecs":
-			b, _ := json.Marshal(step.Params)
-			body = b
-			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
-			req.Header.Set("X-Amz-Target", "AmazonEC2ContainerServiceV20141113."+step.Action)
-			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
-		case "eks":
-			params := make(map[string]any, len(step.Params))
-			for k, v := range step.Params {
-				params[k] = v
-			}
-			method := http.MethodPost
-			path := "/clusters"
-			switch step.Action {
-			case "CreateCluster":
-				path = "/clusters"
-			case "DeleteCluster":
-				method = http.MethodDelete
-				path = "/clusters/" + url.PathEscape(fmt.Sprint(params["name"]))
-			case "CreateNodegroup":
-				cl := fmt.Sprint(params["clusterName"])
-				delete(params, "clusterName")
-				path = "/clusters/" + url.PathEscape(cl) + "/node-groups"
-			case "CreateAccessEntry":
-				cl := fmt.Sprint(params["clusterName"])
-				delete(params, "clusterName")
-				path = "/clusters/" + url.PathEscape(cl) + "/access-entries"
-			case "AssociateAccessPolicy":
-				cl := fmt.Sprint(params["clusterName"])
-				prin := fmt.Sprint(params["principalArn"])
-				delete(params, "clusterName")
-				delete(params, "principalArn")
-				path = "/clusters/" + url.PathEscape(cl) + "/access-entries/" + url.PathEscape(prin) + "/access-policies"
-			case "DeleteAccessEntry":
-				method = http.MethodDelete
-				cl := fmt.Sprint(params["clusterName"])
-				prin := fmt.Sprint(params["principalArn"])
-				path = "/clusters/" + url.PathEscape(cl) + "/access-entries/" + url.PathEscape(prin)
-			case "DisassociateAccessPolicy":
-				method = http.MethodDelete
-				cl := fmt.Sprint(params["clusterName"])
-				prin := fmt.Sprint(params["principalArn"])
-				pol := fmt.Sprint(params["policyArn"])
-				path = "/clusters/" + url.PathEscape(cl) + "/access-entries/" + url.PathEscape(prin) + "/access-policies/" + url.PathEscape(pol)
-			}
-			b, _ := json.Marshal(params)
-			body = b
-			req, _ = http.NewRequestWithContext(ctx, method, path, bytes.NewReader(body))
-			req.Header.Set("Content-Type", "application/json")
-		default:
-			vals := url.Values{"Action": {step.Action}}
-			for k, v := range step.Params {
-				vals.Set(k, fmt.Sprint(v))
-			}
-			body = []byte(vals.Encode())
-			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
-			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		}
 		}
 		if strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
 			req.Header.Set("X-Amz-Security-Token", caller.SessionToken)
@@ -4709,15 +4725,41 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 				return false, "instance not running with public IP"
 			}
 			igws, _ := ec2cp.ListTypedByAccount[ec2cp.InternetGateway](ctx, ec2Store, sess.ID, acctID, "igw")
-			hasIGW := false
+			vpcIGWs := map[string]bool{}
 			for _, g := range igws {
 				if g.VpcID == inst.VpcID {
-					hasIGW = true
+					vpcIGWs[g.ID] = true
+				}
+			}
+			if len(vpcIGWs) == 0 {
+				return false, "VPC has no attached Internet Gateway"
+			}
+			rtbs, _ := ec2cp.ListTypedByAccount[ec2cp.RouteTable](ctx, ec2Store, sess.ID, acctID, "rtb")
+			var effRT *ec2cp.RouteTable
+			for i := range rtbs {
+				if rtbs[i].VpcID != inst.VpcID {
+					continue
+				}
+				if slices.Contains(rtbs[i].SubnetIDs, inst.SubnetID) {
+					effRT = &rtbs[i]
+					break
+				}
+				if rtbs[i].IsMain && effRT == nil {
+					effRT = &rtbs[i]
+				}
+			}
+			if effRT == nil {
+				return false, "subnet has no effective route table"
+			}
+			hasIGWRoute := false
+			for _, rt := range effRT.Routes {
+				if rt.DestinationCidrBlock == "0.0.0.0/0" && vpcIGWs[rt.GatewayID] {
+					hasIGWRoute = true
 					break
 				}
 			}
-			if !hasIGW {
-				return false, "VPC has no attached Internet Gateway"
+			if !hasIGWRoute {
+				return false, fmt.Sprintf("route table %s lacks 0.0.0.0/0 route to an attached IGW", effRT.ID)
 			}
 			sgs, _ := ec2cp.ListTypedByAccount[ec2cp.SecurityGroup](ctx, ec2Store, sess.ID, acctID, "sg")
 			sgOK := false

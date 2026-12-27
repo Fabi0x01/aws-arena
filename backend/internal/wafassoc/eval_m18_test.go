@@ -106,9 +106,9 @@ func TestWAFv2StatementsAndActions(t *testing.T) {
 				Priority: 2,
 				Action: &RuleAction{Block: &BlockAction{
 					CustomResponse: &CustomResponse{
-						ResponseCode:            429,
-						CustomResponseBodyKey:   "denied-body",
-						ResponseHeaders:         []CustomHTTPHeader{{Name: "X-WAF-Rule", Value: "block-ip"}},
+						ResponseCode:          429,
+						CustomResponseBodyKey: "denied-body",
+						ResponseHeaders:       []CustomHTTPHeader{{Name: "X-WAF-Rule", Value: "block-ip"}},
 					},
 				}},
 				Statement: Statement{

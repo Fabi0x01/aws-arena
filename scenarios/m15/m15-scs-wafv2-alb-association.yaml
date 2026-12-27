@@ -2,7 +2,7 @@ id: m15-scs-wafv2-alb-association
 title: Associate WAFv2 Web ACL with Public Application Load Balancer
 domain: Security
 difficulty: medium
-cert_tracks: [SCS-C02, SAA-C03]
+cert_tracks: [SCS-C03, SAA-C03]
 estimated_minutes: 15
 summary: Bind the existing REGIONAL WAFv2 Web ACL to the public ALB so incoming traffic is inspected.
 regions: [us-east-1]

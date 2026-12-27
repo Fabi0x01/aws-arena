@@ -96,6 +96,8 @@ func ParseSigV4(r *http.Request) (accessKey, region, service, payloadHash string
 	return parts[0], parts[2], parts[3], payloadHash, false, nil
 }
 
+var sigV4Now = time.Now
+
 // VerifySigV4 verifies incoming AWS SigV4 signatures (header and presigned query variants)
 // and enforces X-Amz-Security-Token equality for temporary ASIA credentials.
 func VerifySigV4(r *http.Request, body []byte, caller *sts.CallerIdentity) error {
@@ -135,7 +137,7 @@ func VerifySigV4(r *http.Request, body []byte, caller *sts.CallerIdentity) error
 		if e != nil || expSec < 1 || expSec > 604800 {
 			return errors.New("invalid X-Amz-Expires")
 		}
-		now := time.Now().UTC()
+		now := sigV4Now().UTC()
 		const skew = 5 * time.Minute
 		if signedAt.After(now.Add(skew)) {
 			return errors.New("X-Amz-Date is in the future")
@@ -166,9 +168,21 @@ func VerifySigV4(r *http.Request, body []byte, caller *sts.CallerIdentity) error
 				providedSig = strings.TrimPrefix(f, "Signature=")
 			}
 		}
-		amzDate = r.Header.Get("X-Amz-Date")
+		rawAmzDateHeader := r.Header.Get("X-Amz-Date")
+		amzDate = rawAmzDateHeader
 		if amzDate == "" {
 			amzDate = r.Header.Get("Date")
+		}
+		if rawAmzDateHeader != "" {
+			signedAt, err := time.Parse("20060102T150405Z", rawAmzDateHeader)
+			if err != nil {
+				return errors.New("invalid X-Amz-Date")
+			}
+			now := sigV4Now().UTC()
+			const replayWindow = 15 * time.Minute
+			if signedAt.Before(now.Add(-replayWindow)) || signedAt.After(now.Add(replayWindow)) {
+				return errors.New("RequestTimeTooSkewed: X-Amz-Date is outside the 15-minute window")
+			}
 		}
 		payloadHash = r.Header.Get("X-Amz-Content-Sha256")
 		if payloadHash == "" {
@@ -190,9 +204,17 @@ func VerifySigV4(r *http.Request, body []byte, caller *sts.CallerIdentity) error
 	dateStamp, region, service := parts[1], parts[2], parts[3]
 
 	signedHeaders := strings.Split(signedHeadersStr, ";")
+	hasHostHeader := false
+	hasAmzDateSigned := false
 	var canonHeaders strings.Builder
 	for _, h := range signedHeaders {
 		lh := strings.ToLower(strings.TrimSpace(h))
+		if lh == "host" {
+			hasHostHeader = true
+		}
+		if lh == "x-amz-date" {
+			hasAmzDateSigned = true
+		}
 		var val string
 		if lh == "host" {
 			val = r.Host
@@ -210,6 +232,14 @@ func VerifySigV4(r *http.Request, body []byte, caller *sts.CallerIdentity) error
 			val = strings.Join(clean, ",")
 		}
 		fmt.Fprintf(&canonHeaders, "%s:%s\n", lh, val)
+	}
+	if !isPresigned {
+		if !hasHostHeader {
+			return errors.New("SignedHeaders must include host")
+		}
+		if r.Header.Get("X-Amz-Date") != "" && !hasAmzDateSigned {
+			return errors.New("SignedHeaders must include x-amz-date")
+		}
 	}
 
 	canonURI := r.URL.EscapedPath()

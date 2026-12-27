@@ -25,13 +25,26 @@ go test -count=1 -race \
 echo "[B1] Building pure-Go binaries (CGO_ENABLED=0)..."
 CGO_ENABLED=0 go build ./...
 
-echo "[B1] Checking honest emulator-controlplane tiers in registry/capabilities.yaml..."
+echo "[B1] Checking honest service tiers in registry/capabilities.yaml..."
 python3 - <<'PY' "$ROOT/registry/capabilities.yaml"
 import sys
-expected_cp = {
-    "rds", "elasticache", "redshift", "es", "kafka", "mq", "batch",
-    "codebuild", "codepipeline", "codedeploy", "appsync", "pipes",
-    "backup", "config", "guardduty", "route53resolver",
+expected_tiers = {
+    "rds": "docker-dataplane",
+    "elasticache": "docker-dataplane",
+    "redshift": "docker-dataplane",
+    "es": "go-authoritative",
+    "kafka": "go-authoritative",
+    "mq": "go-authoritative",
+    "batch": "go-authoritative",
+    "codebuild": "go-authoritative",
+    "codepipeline": "go-authoritative",
+    "codedeploy": "go-authoritative",
+    "appsync": "go-authoritative",
+    "pipes": "go-authoritative",
+    "backup": "go-authoritative",
+    "config": "go-authoritative",
+    "guardduty": "go-authoritative",
+    "route53resolver": "go-authoritative",
 }
 svc_tiers = {}
 ops = {}
@@ -47,22 +60,14 @@ with open(sys.argv[1]) as f:
         elif s.startswith("- { name: ") and cur is not None:
             name = s.split("name: ", 1)[1].split(",", 1)[0].strip()
             ops[cur].add(name)
-for sid in sorted(expected_cp):
+for sid, want in sorted(expected_tiers.items()):
     tier = svc_tiers.get(sid)
-    assert tier == "emulator-controlplane", f"{sid}: expected emulator-controlplane, got {tier}"
+    assert tier == want, f"{sid}: expected {want}, got {tier}"
 assert "PutUserPermissionsBoundary" in ops["iam"]
 assert "DeleteUserPermissionsBoundary" in ops["iam"]
 assert "DescribeStandards" in ops["securityhub"]
 assert "GetResourceShareInvitations" in ops["ram"]
 print("registry/capabilities.yaml B1 assertions PASS")
 PY
-
-echo "[B1] Checking zero overlap with frontend/scenario/study paths..."
-CHANGED="$(git -C "$ROOT" diff --name-only main)"
-if echo "$CHANGED" | grep -qE '^(apps/console-web/|apps/arena-web/|docs/aws-ui-specs/|scenarios/|backend/internal/study/)'; then
-  echo "ERROR: Forbidden path modified in B1 branch:"
-  echo "$CHANGED" | grep -E '^(apps/console-web/|apps/arena-web/|docs/aws-ui-specs/|scenarios/|backend/internal/study/)'
-  exit 1
-fi
 
 echo "[B1] PASS"

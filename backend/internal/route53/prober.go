@@ -60,10 +60,10 @@ type HealthCheckProber struct {
 	airGappedCheck func(sessionID string) bool
 	onStateChange  func(sessionID, accountID, region, op string)
 	stopEpoch      uint64
-	generations   map[string]uint64
-	statuses      map[string]map[string]HealthCheckStatus // sessionID -> hcID -> status
-	lastProbed    map[string]map[string]time.Time         // sessionID -> hcID -> last probe time
-	cancels       map[string]context.CancelFunc
+	generations    map[string]uint64
+	statuses       map[string]map[string]HealthCheckStatus // sessionID -> hcID -> status
+	lastProbed     map[string]map[string]time.Time         // sessionID -> hcID -> last probe time
+	cancels        map[string]context.CancelFunc
 }
 
 func NewHealthCheckProber(svc *Service, interval time.Duration) *HealthCheckProber {

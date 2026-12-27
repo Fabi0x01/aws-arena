@@ -302,10 +302,10 @@ func TestAutoScalingScheduledActionsSuspendAndProtection(t *testing.T) {
 	// Protect two instances from scale-in.
 	p1, p2 := running[0].ID, running[1].ID
 	if r := call("SetInstanceProtection", url.Values{
-		"AutoScalingGroupName":   {"t61-asg"},
-		"InstanceIds.member.1":   {p1},
-		"InstanceIds.member.2":   {p2},
-		"ProtectedFromScaleIn":   {"true"},
+		"AutoScalingGroupName": {"t61-asg"},
+		"InstanceIds.member.1": {p1},
+		"InstanceIds.member.2": {p2},
+		"ProtectedFromScaleIn": {"true"},
 	}); r.Code != http.StatusOK {
 		t.Fatalf("SetInstanceProtection: %d %s", r.Code, r.Body.String())
 	}

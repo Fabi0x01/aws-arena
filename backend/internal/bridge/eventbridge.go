@@ -768,14 +768,14 @@ func (m *Manager) handleSchedulerPostResponse(ev gateway.PostResponseEvent) {
 			ScheduleExpressionTimezone string `json:"ScheduleExpressionTimezone"`
 			State                      string `json:"State"`
 			Target                     struct {
-				ARN                string               `json:"Arn"`
-				RoleARN            string               `json:"RoleArn"`
-				Input              string               `json:"Input"`
-				EcsParameters      *ebEcsParameters     `json:"EcsParameters"`
-				SqsParameters      *ebSqsParameters     `json:"SqsParameters"`
-				KinesisParameters  *ebKinesisParameters `json:"KinesisParameters"`
-				RetryPolicy        *ebRetryPolicy       `json:"RetryPolicy"`
-				DeadLetterConfig   *ebDeadLetterConfig  `json:"DeadLetterConfig"`
+				ARN               string               `json:"Arn"`
+				RoleARN           string               `json:"RoleArn"`
+				Input             string               `json:"Input"`
+				EcsParameters     *ebEcsParameters     `json:"EcsParameters"`
+				SqsParameters     *ebSqsParameters     `json:"SqsParameters"`
+				KinesisParameters *ebKinesisParameters `json:"KinesisParameters"`
+				RetryPolicy       *ebRetryPolicy       `json:"RetryPolicy"`
+				DeadLetterConfig  *ebDeadLetterConfig  `json:"DeadLetterConfig"`
 			} `json:"Target"`
 		}
 		if json.Unmarshal(ev.ReqBody, &req) != nil {

@@ -229,7 +229,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DescribeLocationS3", "DescribeLocationEfs":
-		var req struct{ LocationArn string `json:"LocationArn"` }
+		var req struct {
+			LocationArn string `json:"LocationArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var loc Location
 		if !s.get(ctx, sid, acct, reg, kindLocation, lastSeg(req.LocationArn, "/"), &loc) {
@@ -249,7 +251,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DeleteLocation":
-		var req struct{ LocationArn string `json:"LocationArn"` }
+		var req struct {
+			LocationArn string `json:"LocationArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		s.del(ctx, sid, acct, reg, kindLocation, lastSeg(req.LocationArn, "/"))
 		writeJSON(w, 200, map[string]any{})
@@ -279,7 +283,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DescribeTask":
-		var req struct{ TaskArn string `json:"TaskArn"` }
+		var req struct {
+			TaskArn string `json:"TaskArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var tk Task
 		if !s.get(ctx, sid, acct, reg, kindTask, lastSeg(req.TaskArn, "/"), &tk) {
@@ -295,7 +301,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DeleteTask":
-		var req struct{ TaskArn string `json:"TaskArn"` }
+		var req struct {
+			TaskArn string `json:"TaskArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		s.del(ctx, sid, acct, reg, kindTask, lastSeg(req.TaskArn, "/"))
 		writeJSON(w, 200, map[string]any{})
@@ -338,7 +346,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 				ex.ErrorDetail = fmt.Sprintf("ListObjectsV2 HTTP %d: %s", code, string(body))
 			} else {
 				var lr struct {
-					Contents []struct{ Key string `xml:"Key"` } `xml:"Contents"`
+					Contents []struct {
+						Key string `xml:"Key"`
+					} `xml:"Contents"`
 				}
 				_ = xml.Unmarshal(body, &lr)
 				for _, obj := range lr.Contents {
@@ -400,7 +410,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 				ex.ErrorDetail = fmt.Sprintf("ListObjectsV2 HTTP %d: %s", code, string(body))
 			} else {
 				var lr struct {
-					Contents []struct{ Key string `xml:"Key"` } `xml:"Contents"`
+					Contents []struct {
+						Key string `xml:"Key"`
+					} `xml:"Contents"`
 				}
 				_ = xml.Unmarshal(body, &lr)
 				for _, obj := range lr.Contents {
@@ -458,7 +470,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DescribeTaskExecution":
-		var req struct{ TaskExecutionArn string `json:"TaskExecutionArn"` }
+		var req struct {
+			TaskExecutionArn string `json:"TaskExecutionArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var ex TaskExecution
 		if !s.get(ctx, sid, acct, reg, kindExecution, lastSeg(req.TaskExecutionArn, "/"), &ex) {
@@ -469,7 +483,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "ListTaskExecutions":
-		var req struct{ TaskArn string `json:"TaskArn"` }
+		var req struct {
+			TaskArn string `json:"TaskArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		all := list[TaskExecution](ctx, s, sid, acct, reg, kindExecution)
 		out := make([]map[string]any, 0)
@@ -483,7 +499,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "CancelTaskExecution":
-		var req struct{ TaskExecutionArn string `json:"TaskExecutionArn"` }
+		var req struct {
+			TaskExecutionArn string `json:"TaskExecutionArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		id := lastSeg(req.TaskExecutionArn, "/")
 		var ex TaskExecution
@@ -495,7 +513,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "CreateAgent":
-		var req struct{ AgentName string `json:"AgentName"` }
+		var req struct {
+			AgentName string `json:"AgentName"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		id := "agent-" + randID(6)
 		ag := Agent{AgentArn: fmt.Sprintf("arn:aws:datasync:%s:%s:agent/%s", reg, acct, id), Name: req.AgentName, Status: "ONLINE"}
@@ -508,7 +528,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DeleteAgent":
-		var req struct{ AgentArn string `json:"AgentArn"` }
+		var req struct {
+			AgentArn string `json:"AgentArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		s.del(ctx, sid, acct, reg, kindAgent, lastSeg(req.AgentArn, "/"))
 		writeJSON(w, 200, map[string]any{})

@@ -49,11 +49,11 @@ type DestinationConfig struct {
 }
 
 type EventInvokeConfig struct {
-	LastModified                 string             `json:"LastModified,omitempty"`
-	FunctionArn                  string             `json:"FunctionArn,omitempty"`
-	MaximumRetryAttempts         *int               `json:"MaximumRetryAttempts,omitempty"`
-	MaximumEventAgeInSeconds     *int               `json:"MaximumEventAgeInSeconds,omitempty"`
-	DestinationConfig            *DestinationConfig `json:"DestinationConfig,omitempty"`
+	LastModified             string             `json:"LastModified,omitempty"`
+	FunctionArn              string             `json:"FunctionArn,omitempty"`
+	MaximumRetryAttempts     *int               `json:"MaximumRetryAttempts,omitempty"`
+	MaximumEventAgeInSeconds *int               `json:"MaximumEventAgeInSeconds,omitempty"`
+	DestinationConfig        *DestinationConfig `json:"DestinationConfig,omitempty"`
 }
 
 type EventFilter struct {
@@ -73,23 +73,23 @@ type AliasRoutingConfig struct {
 }
 
 type FunctionConfig struct {
-	FunctionName                 string            `json:"FunctionName"`
-	FunctionArn                  string            `json:"FunctionArn"`
-	AccountID                    string            `json:"AccountId,omitempty"`
-	Region                       string            `json:"Region,omitempty"`
-	Runtime                      string            `json:"Runtime,omitempty"`
-	Role                         string            `json:"Role"`
-	Handler                      string            `json:"Handler,omitempty"`
-	Description                  string            `json:"Description,omitempty"`
-	PackageType                  string            `json:"PackageType,omitempty"` // Zip | Image
-	ImageUri                     string            `json:"ImageUri,omitempty"`
-	Timeout                      int               `json:"Timeout"`
-	MemorySize                   int               `json:"MemorySize"`
-	CodeSize                     int64             `json:"CodeSize"`
-	CodeSha256                   string            `json:"CodeSha256"`
-	Version                      string            `json:"Version"`
-	State                        string            `json:"State"`
-	LastModified                 string            `json:"LastModified"`
+	FunctionName                 string             `json:"FunctionName"`
+	FunctionArn                  string             `json:"FunctionArn"`
+	AccountID                    string             `json:"AccountId,omitempty"`
+	Region                       string             `json:"Region,omitempty"`
+	Runtime                      string             `json:"Runtime,omitempty"`
+	Role                         string             `json:"Role"`
+	Handler                      string             `json:"Handler,omitempty"`
+	Description                  string             `json:"Description,omitempty"`
+	PackageType                  string             `json:"PackageType,omitempty"` // Zip | Image
+	ImageUri                     string             `json:"ImageUri,omitempty"`
+	Timeout                      int                `json:"Timeout"`
+	MemorySize                   int                `json:"MemorySize"`
+	CodeSize                     int64              `json:"CodeSize"`
+	CodeSha256                   string             `json:"CodeSha256"`
+	Version                      string             `json:"Version"`
+	State                        string             `json:"State"`
+	LastModified                 string             `json:"LastModified"`
 	Environment                  Environment        `json:"Environment,omitempty"`
 	VpcConfig                    VpcConfig          `json:"VpcConfig,omitempty"`
 	FileSystemConfigs            []FileSystemConfig `json:"FileSystemConfigs,omitempty"`

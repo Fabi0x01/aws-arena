@@ -2,7 +2,7 @@ id: m15-saa-opensearch-domain-provision
 title: Provision Amazon OpenSearch Search Domain
 domain: Operations
 difficulty: easy
-cert_tracks: [SAA-C03, SOA-C02]
+cert_tracks: [SAA-C03, SOA-C03]
 estimated_minutes: 10
 summary: Create the arena-logs-search OpenSearch domain for centralized operational log search.
 regions: [us-east-1]

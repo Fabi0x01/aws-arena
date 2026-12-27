@@ -2,7 +2,7 @@ id: m15-soa-ec2-launch-template-version
 title: Publish Version 2 of EC2 Launch Template
 domain: Compute
 difficulty: easy
-cert_tracks: [SOA-C02, SAA-C03]
+cert_tracks: [SOA-C03, SAA-C03]
 estimated_minutes: 10
 summary: Create version 2 of launch template app-golden-lt upgrading InstanceType to t3.small.
 regions: [us-east-1]

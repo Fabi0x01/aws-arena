@@ -34,16 +34,16 @@ var (
 
 // AccessPoint mirrors the AWS EFS AccessPointDescription wire shape.
 type AccessPoint struct {
-	AccessPointId  string            `json:"AccessPointId"`
-	AccessPointArn string            `json:"AccessPointArn"`
-	FileSystemId   string            `json:"FileSystemId"`
-	OwnerId        string            `json:"OwnerId"`
-	Name           string            `json:"Name,omitempty"`
-	LifeCycleState string            `json:"LifeCycleState"`
-	PosixUser      *PosixUser        `json:"PosixUser,omitempty"`
-	RootDirectory  *RootDirectory    `json:"RootDirectory,omitempty"`
-	Tags           []EFSTag          `json:"Tags,omitempty"`
-	Region         string            `json:"-"`
+	AccessPointId  string         `json:"AccessPointId"`
+	AccessPointArn string         `json:"AccessPointArn"`
+	FileSystemId   string         `json:"FileSystemId"`
+	OwnerId        string         `json:"OwnerId"`
+	Name           string         `json:"Name,omitempty"`
+	LifeCycleState string         `json:"LifeCycleState"`
+	PosixUser      *PosixUser     `json:"PosixUser,omitempty"`
+	RootDirectory  *RootDirectory `json:"RootDirectory,omitempty"`
+	Tags           []EFSTag       `json:"Tags,omitempty"`
+	Region         string         `json:"-"`
 }
 
 type PosixUser struct {

@@ -813,7 +813,9 @@ func (h *Handler) registerM3Routes() {
 
 		if code, body := h.callGateway(r.Context(), caller, reg, "dynamodb", http.MethodPost, "/",
 			map[string]string{"X-Amz-Target": "DynamoDB_20120810.ListTables", "Content-Type": "application/x-amz-json-1.0"}, []byte("{}")); code < 400 {
-			var p struct{ TableNames []string `json:"TableNames"` }
+			var p struct {
+				TableNames []string `json:"TableNames"`
+			}
 			if json.Unmarshal([]byte(body), &p) == nil && p.TableNames != nil {
 				out["tables"] = p.TableNames
 			}
@@ -822,7 +824,9 @@ func (h *Handler) registerM3Routes() {
 		}
 		if code, body := h.callGateway(r.Context(), caller, reg, "sqs", http.MethodPost, "/",
 			map[string]string{"X-Amz-Target": "AmazonSQS.ListQueues", "Content-Type": "application/x-amz-json-1.0"}, []byte("{}")); code < 400 {
-			var p struct{ QueueUrls []string `json:"QueueUrls"` }
+			var p struct {
+				QueueUrls []string `json:"QueueUrls"`
+			}
 			if json.Unmarshal([]byte(body), &p) == nil && p.QueueUrls != nil {
 				out["queues"] = p.QueueUrls
 			}
@@ -837,7 +841,9 @@ func (h *Handler) registerM3Routes() {
 		}
 		if code, body := h.callGateway(r.Context(), caller, reg, "events", http.MethodPost, "/",
 			map[string]string{"X-Amz-Target": "AWSEvents.ListEventBuses", "Content-Type": "application/x-amz-json-1.1"}, []byte("{}")); code < 400 {
-			var p struct{ EventBuses []any `json:"EventBuses"` }
+			var p struct {
+				EventBuses []any `json:"EventBuses"`
+			}
 			if json.Unmarshal([]byte(body), &p) == nil && p.EventBuses != nil {
 				out["buses"] = p.EventBuses
 			}
@@ -846,7 +852,9 @@ func (h *Handler) registerM3Routes() {
 		}
 		if code, body := h.callGateway(r.Context(), caller, reg, "states", http.MethodPost, "/",
 			map[string]string{"X-Amz-Target": "AWSStepFunctions.ListStateMachines", "Content-Type": "application/x-amz-json-1.0"}, []byte("{}")); code < 400 {
-			var p struct{ StateMachines []any `json:"stateMachines"` }
+			var p struct {
+				StateMachines []any `json:"stateMachines"`
+			}
 			if json.Unmarshal([]byte(body), &p) == nil && p.StateMachines != nil {
 				out["state_machines"] = p.StateMachines
 			}
@@ -855,7 +863,9 @@ func (h *Handler) registerM3Routes() {
 		}
 		if code, body := h.callGateway(r.Context(), caller, reg, "kinesis", http.MethodPost, "/",
 			map[string]string{"X-Amz-Target": "Kinesis_20131202.ListStreams", "Content-Type": "application/x-amz-json-1.1"}, []byte("{}")); code < 400 {
-			var p struct{ StreamNames []string `json:"StreamNames"` }
+			var p struct {
+				StreamNames []string `json:"StreamNames"`
+			}
 			if json.Unmarshal([]byte(body), &p) == nil && p.StreamNames != nil {
 				out["streams"] = p.StreamNames
 			}
@@ -1050,7 +1060,9 @@ func (h *Handler) registerM3Routes() {
 
 		if code, body := h.callGateway(r.Context(), caller, reg, "secretsmanager", http.MethodPost, "/",
 			map[string]string{"X-Amz-Target": "secretsmanager.ListSecrets", "Content-Type": "application/x-amz-json-1.1"}, []byte("{}")); code < 400 {
-			var p struct{ SecretList []any `json:"SecretList"` }
+			var p struct {
+				SecretList []any `json:"SecretList"`
+			}
 			if json.Unmarshal([]byte(body), &p) == nil && p.SecretList != nil {
 				out["secrets"] = p.SecretList
 			}
@@ -1059,7 +1071,9 @@ func (h *Handler) registerM3Routes() {
 		}
 		if code, body := h.callGateway(r.Context(), caller, reg, "ssm", http.MethodPost, "/",
 			map[string]string{"X-Amz-Target": "AmazonSSM.DescribeParameters", "Content-Type": "application/x-amz-json-1.1"}, []byte("{}")); code < 400 {
-			var p struct{ Parameters []any `json:"Parameters"` }
+			var p struct {
+				Parameters []any `json:"Parameters"`
+			}
 			if json.Unmarshal([]byte(body), &p) == nil && p.Parameters != nil {
 				out["parameters"] = p.Parameters
 			}
@@ -1068,7 +1082,9 @@ func (h *Handler) registerM3Routes() {
 		}
 		if code, body := h.callGateway(r.Context(), caller, reg, "logs", http.MethodPost, "/",
 			map[string]string{"X-Amz-Target": "Logs_20140328.DescribeLogGroups", "Content-Type": "application/x-amz-json-1.1"}, []byte("{}")); code < 400 {
-			var p struct{ LogGroups []any `json:"logGroups"` }
+			var p struct {
+				LogGroups []any `json:"logGroups"`
+			}
 			if json.Unmarshal([]byte(body), &p) == nil && p.LogGroups != nil {
 				out["log_groups"] = p.LogGroups
 			}

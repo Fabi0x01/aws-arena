@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Fabi0x01/aws-arena/backend/internal/localguard"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
 	"github.com/Fabi0x01/aws-arena/backend/internal/study"
 	"gopkg.in/yaml.v3"
@@ -713,7 +714,12 @@ func NewAPIHandlerWithOptions(sm *SessionManager, scenarios []ScenarioEnvelope, 
 		opts.Study.RegisterRoutes(mux)
 	}
 
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !localguard.CheckPortalAPI(w, r) {
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

@@ -115,7 +115,7 @@ type Broker struct {
 	clients  map[*mqttClient]struct{}
 	wsSubs   map[*wsSubscriber]struct{}
 	retained map[string]map[string]RetainedMessage // sessionID -> topic -> msg
-	shadows  map[string]map[string]map[string]any // sessionID -> thingName -> shadowDoc
+	shadows  map[string]map[string]map[string]any  // sessionID -> thingName -> shadowDoc
 	closed   bool
 	wg       sync.WaitGroup
 

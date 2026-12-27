@@ -2,7 +2,7 @@ id: m15-scs-guardduty-enable-detector
 title: Re-Enable Suspended Amazon GuardDuty Detector
 domain: Security
 difficulty: easy
-cert_tracks: [SCS-C02]
+cert_tracks: [SCS-C03]
 estimated_minutes: 10
 summary: Enable the disabled GuardDuty threat detector so CloudTrail and VPC Flow Logs are monitored.
 regions: [us-east-1]

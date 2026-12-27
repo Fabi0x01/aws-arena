@@ -2,7 +2,7 @@ id: m15-sap-cloudformation-stack-deploy
 title: Provision Declarative S3 Bucket via CloudFormation Stack
 domain: Governance
 difficulty: easy
-cert_tracks: [SAP-C02, SOA-C02]
+cert_tracks: [SAP-C03, SOA-C03]
 estimated_minutes: 10
 summary: Deploy the core-artifacts-stack CloudFormation stack to provision an S3 bucket declaratively.
 regions: [us-east-1]

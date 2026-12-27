@@ -135,8 +135,9 @@ func buildDSN(path, query string) string {
 // migrations, and opens a query_only reader pool for file-backed databases.
 func Open(path string) (*Store, error) {
 	isMem := isMemoryPath(path)
+	var cleanPath string
 	if !isMem {
-		cleanPath := path
+		cleanPath = path
 		if strings.HasPrefix(cleanPath, "file:") {
 			cleanPath = strings.TrimPrefix(cleanPath, "file:")
 			if idx := strings.IndexByte(cleanPath, '?'); idx >= 0 {
@@ -149,9 +150,10 @@ func Open(path string) (*Store, error) {
 				cleanPath = unesc
 			}
 		}
-		if err := os.MkdirAll(filepath.Dir(cleanPath), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(cleanPath), 0o700); err != nil {
 			return nil, fmt.Errorf("create db dir: %w", err)
 		}
+		_ = os.Chmod(filepath.Dir(cleanPath), 0o700)
 	}
 
 	writerDSN := buildDSN(path, writerPragmasQuery)
@@ -165,6 +167,9 @@ func Open(path string) (*Store, error) {
 	if err := writer.Ping(); err != nil {
 		_ = writer.Close()
 		return nil, fmt.Errorf("ping sqlite writer: %w", err)
+	}
+	if !isMem {
+		_ = os.Chmod(cleanPath, 0o600)
 	}
 
 	// Refuse newer schema versions BEFORE executing schemaSQL or mutating the DB.

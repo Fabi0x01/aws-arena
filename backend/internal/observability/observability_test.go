@@ -60,7 +60,9 @@ func TestB6ObservabilityAndComplianceEngines(t *testing.T) {
 	gd.AnalyzeAuditEvent(ctx, "s1", "123456789012", "us-east-1", caller.PrincipalARN, "cloudtrail", "StopLogging", true)
 	rrLF2 := httptest.NewRecorder()
 	gd.HandleAWS(rrLF2, httptest.NewRequest(http.MethodPost, "/detector/"+detResp.DetectorId+"/findings", nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "ListFindings", Region: "us-east-1", RawBody: []byte(`{}`)}, caller)
-	var lf2 struct{ FindingIds []string `json:"findingIds"` }
+	var lf2 struct {
+		FindingIds []string `json:"findingIds"`
+	}
 	_ = json.Unmarshal(rrLF2.Body.Bytes(), &lf2)
 	if len(lf2.FindingIds) < 2 {
 		t.Fatalf("expected >=2 findings incl CloudTrailLoggingDisabled, got %+v", lf2)

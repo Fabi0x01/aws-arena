@@ -42,15 +42,15 @@ type TrackStudyStats struct {
 }
 
 type StudyStats struct {
-	TotalCards     int               `json:"total_cards"`
-	DueCount       int               `json:"due_count"`
-	NewCount       int               `json:"new_count"`
-	LearningCount  int               `json:"learning_count"`
-	ReviewCount    int               `json:"review_count"`
-	RelearningCount int              `json:"relearning_count"`
-	ReviewedToday  int               `json:"reviewed_today"`
-	MasteryPercent float64           `json:"mastery_percent"`
-	ByTrack        []TrackStudyStats `json:"by_track"`
+	TotalCards      int               `json:"total_cards"`
+	DueCount        int               `json:"due_count"`
+	NewCount        int               `json:"new_count"`
+	LearningCount   int               `json:"learning_count"`
+	ReviewCount     int               `json:"review_count"`
+	RelearningCount int               `json:"relearning_count"`
+	ReviewedToday   int               `json:"reviewed_today"`
+	MasteryPercent  float64           `json:"mastery_percent"`
+	ByTrack         []TrackStudyStats `json:"by_track"`
 }
 
 type QueueResponse struct {
@@ -59,10 +59,10 @@ type QueueResponse struct {
 }
 
 type ReviewResponse struct {
-	Card            CardState      `json:"card"`
-	IntervalLabel   string         `json:"interval_label"`
+	Card             CardState      `json:"card"`
+	IntervalLabel    string         `json:"interval_label"`
 	IntervalPreviews map[int]string `json:"interval_previews"`
-	Stats           StudyStats     `json:"stats"`
+	Stats            StudyStats     `json:"stats"`
 }
 
 type DomainScore struct {
@@ -97,19 +97,19 @@ type ExamAttemptSummary struct {
 }
 
 type ExamDetailResponse struct {
-	Attempt        ExamAttemptSummary     `json:"attempt"`
-	Questions      []PublicQuestion       `json:"questions,omitempty"`
-	GradedQuestions []GradedQuestion      `json:"graded_questions,omitempty"`
-	DomainScores   map[string]DomainScore `json:"domain_scores,omitempty"`
+	Attempt         ExamAttemptSummary     `json:"attempt"`
+	Questions       []PublicQuestion       `json:"questions,omitempty"`
+	GradedQuestions []GradedQuestion       `json:"graded_questions,omitempty"`
+	DomainScores    map[string]DomainScore `json:"domain_scores,omitempty"`
 }
 
 type TrackExamInfo struct {
-	Code           string  `json:"code"`
-	Title          string  `json:"title"`
-	Level          string  `json:"level"`
-	PassingScore   int     `json:"passing_score"`
-	PassingPercent float64 `json:"passing_percent"`
-	ExamMinutes    int     `json:"exam_minutes"`
+	Code           string            `json:"code"`
+	Title          string            `json:"title"`
+	Level          string            `json:"level"`
+	PassingScore   int               `json:"passing_score"`
+	PassingPercent float64           `json:"passing_percent"`
+	ExamMinutes    int               `json:"exam_minutes"`
 	QuestionCount  int               `json:"question_count"`
 	CardCount      int               `json:"card_count"`
 	Variants       []ExamVariantInfo `json:"variants,omitempty"`
@@ -231,9 +231,11 @@ func (s *Service) computeStats(ctx context.Context, track string, states map[str
 }
 
 func (s *Service) GetQueue(ctx context.Context, track string, limit int, now time.Time) (QueueResponse, error) {
-	if track != "" && track != "All" && !ValidTrack(track) {
+	normTrack := NormalizeTrackCode(track)
+	if track != "" && track != "All" && !ValidTrack(normTrack) {
 		return QueueResponse{}, ErrInvalidTrack
 	}
+	track = normTrack
 	if limit <= 0 {
 		limit = 50
 	} else if limit > 200 {
@@ -454,11 +456,59 @@ func shuffleQuestions(qs []ExamQuestion) {
 	}
 }
 
+func randomPermutation(n int) []int {
+	perm := make([]int, n)
+	for i := 0; i < n; i++ {
+		perm[i] = i
+	}
+	for i := n - 1; i > 0; i-- {
+		nBig, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
+		if err != nil {
+			continue
+		}
+		j := int(nBig.Int64())
+		perm[i], perm[j] = perm[j], perm[i]
+	}
+	return perm
+}
+
+func validPerm(perm []int, n int) bool {
+	if len(perm) != n {
+		return false
+	}
+	seen := make([]bool, n)
+	for _, idx := range perm {
+		if idx < 0 || idx >= n || seen[idx] {
+			return false
+		}
+		seen[idx] = true
+	}
+	return true
+}
+
+func applyOptionOrder(q ExamQuestion, perm []int) ([]string, int) {
+	n := len(q.Options)
+	if !validPerm(perm, n) {
+		opts := make([]string, n)
+		copy(opts, q.Options)
+		return opts, q.CorrectIndex
+	}
+	opts := make([]string, n)
+	correct := q.CorrectIndex
+	for dst, src := range perm {
+		opts[dst] = q.Options[src]
+		if src == q.CorrectIndex {
+			correct = dst
+		}
+	}
+	return opts, correct
+}
+
 func (s *Service) StartExam(ctx context.Context, req StartExamRequest, now time.Time) (ExamDetailResponse, error) {
 	if s == nil || s.db == nil {
 		return ExamDetailResponse{}, fmt.Errorf("study store unavailable")
 	}
-	track := req.Track
+	track := NormalizeTrackCode(req.Track)
 	if track == "" {
 		track = "All"
 	}
@@ -499,18 +549,25 @@ func (s *Service) StartExam(ctx context.Context, req StartExamRequest, now time.
 	shuffleQuestions(pool)
 	selected := pool[:count]
 	qids := make([]string, count)
+	optionOrders := make(map[string][]int, count)
 	pub := make([]PublicQuestion, count)
 	for i, q := range selected {
 		qids[i] = q.ID
-		pub[i] = q.ToPublic()
+		perm := randomPermutation(len(q.Options))
+		optionOrders[q.ID] = perm
+		opts, _ := applyOptionOrder(q, perm)
+		pq := q.ToPublic()
+		pq.Options = opts
+		pub[i] = pq
 	}
 	qidsJSON, _ := json.Marshal(qids)
+	ordersJSON, _ := json.Marshal(optionOrders)
 	nowStr := now.UTC().Format(time.RFC3339)
 	id := newExamID()
 	_, err := s.db.DB().ExecContext(ctx,
-		`INSERT INTO exam_attempts (id, track, variant, mode, time_limit_minutes, question_ids_json, answers_json, status, total_count, started_at)
-		 VALUES (?, ?, ?, ?, ?, ?, '{}', 'in_progress', ?, ?)`,
-		id, track, req.Variant, mode, mins, string(qidsJSON), count, nowStr,
+		`INSERT INTO exam_attempts (id, track, variant, mode, time_limit_minutes, question_ids_json, option_orders_json, answers_json, status, total_count, started_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, '{}', 'in_progress', ?, ?)`,
+		id, track, req.Variant, mode, mins, string(qidsJSON), string(ordersJSON), count, nowStr,
 	)
 	if err != nil {
 		return ExamDetailResponse{}, err
@@ -536,12 +593,12 @@ func (s *Service) GetExam(ctx context.Context, id string) (ExamDetailResponse, e
 		return ExamDetailResponse{}, fmt.Errorf("study store unavailable")
 	}
 	var att ExamAttemptSummary
-	var qidsJSON, answersJSON, domainJSON string
+	var qidsJSON, ordersJSON, answersJSON, domainJSON string
 	var passedInt int
 	err := s.db.ReadDB().QueryRowContext(ctx,
-		`SELECT id, track, variant, mode, time_limit_minutes, question_ids_json, answers_json, status, score_percent, correct_count, total_count, passed, domain_scores_json, started_at, submitted_at
+		`SELECT id, track, variant, mode, time_limit_minutes, question_ids_json, option_orders_json, answers_json, status, score_percent, correct_count, total_count, passed, domain_scores_json, started_at, submitted_at
 		 FROM exam_attempts WHERE id=?`, id,
-	).Scan(&att.ID, &att.Track, &att.Variant, &att.Mode, &att.TimeLimitMinutes, &qidsJSON, &answersJSON, &att.Status,
+	).Scan(&att.ID, &att.Track, &att.Variant, &att.Mode, &att.TimeLimitMinutes, &qidsJSON, &ordersJSON, &answersJSON, &att.Status,
 		&att.ScorePercent, &att.CorrectCount, &att.TotalCount, &passedInt, &domainJSON, &att.StartedAt, &att.SubmittedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ExamDetailResponse{}, ErrExamNotFound
@@ -549,6 +606,7 @@ func (s *Service) GetExam(ctx context.Context, id string) (ExamDetailResponse, e
 	if err != nil {
 		return ExamDetailResponse{}, err
 	}
+	att.Track = NormalizeTrackCode(att.Track)
 	att.Passed = passedInt == 1
 	att.PassingPercent = PassingPercentForTrack(att.Track)
 
@@ -556,12 +614,19 @@ func (s *Service) GetExam(ctx context.Context, id string) (ExamDetailResponse, e
 	if err := json.Unmarshal([]byte(qidsJSON), &qids); err != nil {
 		return ExamDetailResponse{}, fmt.Errorf("corrupt question_ids_json: %w", err)
 	}
+	optionOrders := map[string][]int{}
+	if ordersJSON != "" && ordersJSON != "{}" {
+		_ = json.Unmarshal([]byte(ordersJSON), &optionOrders)
+	}
 
 	if att.Status != "submitted" {
 		pub := make([]PublicQuestion, 0, len(qids))
 		for _, qid := range qids {
 			if q, ok := questionByID(qid); ok {
-				pub = append(pub, q.ToPublic())
+				opts, _ := applyOptionOrder(q, optionOrders[qid])
+				pq := q.ToPublic()
+				pq.Options = opts
+				pub = append(pub, pq)
 			}
 		}
 		return ExamDetailResponse{Attempt: att, Questions: pub}, nil
@@ -575,7 +640,7 @@ func (s *Service) GetExam(ctx context.Context, id string) (ExamDetailResponse, e
 	if err := json.Unmarshal([]byte(domainJSON), &domainScores); err != nil {
 		return ExamDetailResponse{}, fmt.Errorf("corrupt domain_scores_json: %w", err)
 	}
-	graded := buildGradedQuestions(qids, answers)
+	graded := buildGradedQuestions(qids, answers, optionOrders)
 	return ExamDetailResponse{
 		Attempt:         att,
 		GradedQuestions: graded,
@@ -583,21 +648,20 @@ func (s *Service) GetExam(ctx context.Context, id string) (ExamDetailResponse, e
 	}, nil
 }
 
-func buildGradedQuestions(qids []string, answers map[string]int) []GradedQuestion {
+func buildGradedQuestions(qids []string, answers map[string]int, optionOrders map[string][]int) []GradedQuestion {
 	out := make([]GradedQuestion, 0, len(qids))
 	for _, qid := range qids {
 		q, ok := questionByID(qid)
 		if !ok {
 			continue
 		}
-		opts := make([]string, len(q.Options))
-		copy(opts, q.Options)
+		opts, correctIdx := applyOptionOrder(q, optionOrders[qid])
 		var ua *int
 		isCorrect := false
-		if v, answered := answers[qid]; answered && v >= 0 && v < len(q.Options) {
+		if v, answered := answers[qid]; answered && v >= 0 && v < len(opts) {
 			vc := v
 			ua = &vc
-			isCorrect = v == q.CorrectIndex
+			isCorrect = v == correctIdx
 		}
 		out = append(out, GradedQuestion{
 			ID:                q.ID,
@@ -606,7 +670,7 @@ func buildGradedQuestions(qids []string, answers map[string]int) []GradedQuestio
 			Stem:              q.Stem,
 			Options:           opts,
 			UserAnswer:        ua,
-			CorrectIndex:      q.CorrectIndex,
+			CorrectIndex:      correctIdx,
 			IsCorrect:         isCorrect,
 			Explanation:       q.Explanation,
 			RelatedScenarioID: q.RelatedScenarioID,
@@ -629,17 +693,18 @@ func (s *Service) SubmitExam(ctx context.Context, id string, answers map[string]
 	defer func() { _ = tx.Rollback() }()
 
 	var att ExamAttemptSummary
-	var qidsJSON string
+	var qidsJSON, ordersJSON string
 	err = tx.QueryRowContext(ctx,
-		`SELECT id, track, variant, mode, time_limit_minutes, question_ids_json, status, total_count, started_at
+		`SELECT id, track, variant, mode, time_limit_minutes, question_ids_json, option_orders_json, status, total_count, started_at
 		 FROM exam_attempts WHERE id=?`, id,
-	).Scan(&att.ID, &att.Track, &att.Variant, &att.Mode, &att.TimeLimitMinutes, &qidsJSON, &att.Status, &att.TotalCount, &att.StartedAt)
+	).Scan(&att.ID, &att.Track, &att.Variant, &att.Mode, &att.TimeLimitMinutes, &qidsJSON, &ordersJSON, &att.Status, &att.TotalCount, &att.StartedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ExamDetailResponse{}, ErrExamNotFound
 	}
 	if err != nil {
 		return ExamDetailResponse{}, err
 	}
+	att.Track = NormalizeTrackCode(att.Track)
 	if att.Status == "submitted" {
 		return ExamDetailResponse{}, ErrAlreadySubmitted
 	}
@@ -656,6 +721,10 @@ func (s *Service) SubmitExam(ctx context.Context, id string, answers map[string]
 	if err := json.Unmarshal([]byte(qidsJSON), &qids); err != nil {
 		return ExamDetailResponse{}, fmt.Errorf("corrupt question_ids_json: %w", err)
 	}
+	optionOrders := map[string][]int{}
+	if ordersJSON != "" && ordersJSON != "{}" {
+		_ = json.Unmarshal([]byte(ordersJSON), &optionOrders)
+	}
 	sanitized := make(map[string]int, len(qids))
 	for _, qid := range qids {
 		q, ok := questionByID(qid)
@@ -666,7 +735,7 @@ func (s *Service) SubmitExam(ctx context.Context, id string, answers map[string]
 			sanitized[qid] = v
 		}
 	}
-	graded := buildGradedQuestions(qids, sanitized)
+	graded := buildGradedQuestions(qids, sanitized, optionOrders)
 	correct := 0
 	domAgg := map[string]*DomainScore{}
 	for _, gq := range graded {
@@ -756,6 +825,7 @@ func (s *Service) ListExamAttempts(ctx context.Context, limit int) ([]ExamAttemp
 			&a.ScorePercent, &a.CorrectCount, &a.TotalCount, &passedInt, &a.StartedAt, &a.SubmittedAt); err != nil {
 			return nil, err
 		}
+		a.Track = NormalizeTrackCode(a.Track)
 		a.Passed = passedInt == 1
 		a.PassingPercent = PassingPercentForTrack(a.Track)
 		out = append(out, a)

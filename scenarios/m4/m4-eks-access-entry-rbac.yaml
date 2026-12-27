@@ -2,7 +2,7 @@ id: m4-eks-access-entry-rbac
 title: EKS Access Entry & Cluster Admin RBAC
 domain: Containers
 difficulty: easy
-cert_tracks: [SAP-C02, SCS-C02, SOA-C02]
+cert_tracks: [SAP-C03, SCS-C03, SOA-C03]
 estimated_minutes: 20
 summary: Grant IAM role EksOperator cluster-admin access to EKS cluster eks-rbac-lab using EKS Access Entries and Access Policies.
 regions:

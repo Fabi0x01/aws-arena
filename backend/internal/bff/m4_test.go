@@ -75,9 +75,9 @@ func TestM4BFFOverviewAndKubeconfig(t *testing.T) {
 
 	_ = ecrSvc.Store().PutRepo(ctx, sess.ID, ecr.Repository{
 		RepositoryArn: "arn:aws:ecr:us-east-1:111111111111:repository/app/web",
-		RegistryId: "111111111111", RepositoryName: "app/web",
+		RegistryId:    "111111111111", RepositoryName: "app/web",
 		RepositoryUri: "127.0.0.1:5000/111111111111/app/web",
-		AccountID: "111111111111", Region: "us-east-1",
+		AccountID:     "111111111111", Region: "us-east-1",
 	})
 	_ = ecsSvc.Store().Put(ctx, sess.ID, "111111111111", "us-east-1", "cluster", "arn:aws:ecs:us-east-1:111111111111:cluster/c1", ecs.Cluster{
 		ClusterArn: "arn:aws:ecs:us-east-1:111111111111:cluster/c1", ClusterName: "c1", Status: "ACTIVE",
@@ -110,7 +110,7 @@ func TestM4BFFOverviewAndKubeconfig(t *testing.T) {
 		{"/api/console/eks/clusters/k1/pods/kube-system/coredns-1/logs?tail=50", "fake-logs kube-system/coredns-1"},
 		{"/api/console/home", `"ecr_repositories":1`},
 	} {
-		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		req := httptest.NewRequest(http.MethodGet, "http://"+sess.ID+".console.localhost:8080"+tc.path, nil)
 		rr := httptest.NewRecorder()
 		h.ServeHTTP(rr, req)
 		if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), tc.want) {
@@ -175,7 +175,7 @@ func TestM4BFFEKSGatedByIAM(t *testing.T) {
 	})
 
 	for _, p := range []string{"/api/console/eks/clusters/k1/kubeconfig", "/api/console/eks/clusters/k1/workloads"} {
-		reqDeny := httptest.NewRequest(http.MethodGet, p, nil)
+		reqDeny := httptest.NewRequest(http.MethodGet, "http://"+sess.ID+".console.localhost:8080"+p, nil)
 		reqDeny.AddCookie(&http.Cookie{Name: "arena_console_ak", Value: noEKS.AccessKeyID})
 		rrDeny := httptest.NewRecorder()
 		h.ServeHTTP(rrDeny, reqDeny)
@@ -183,7 +183,7 @@ func TestM4BFFEKSGatedByIAM(t *testing.T) {
 			t.Fatalf("%s expected 403 for NoEKS, got %d: %s", p, rrDeny.Code, rrDeny.Body.String())
 		}
 
-		reqAllow := httptest.NewRequest(http.MethodGet, p, nil)
+		reqAllow := httptest.NewRequest(http.MethodGet, "http://"+sess.ID+".console.localhost:8080"+p, nil)
 		reqAllow.AddCookie(&http.Cookie{Name: "arena_console_ak", Value: yesEKS.AccessKeyID})
 		rrAllow := httptest.NewRecorder()
 		h.ServeHTTP(rrAllow, reqAllow)

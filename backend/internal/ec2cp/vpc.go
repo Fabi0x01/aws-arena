@@ -128,10 +128,12 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			},
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "nacl", acl.ID, acl)
-		// Default SG.
+		// Default SG includes AWS's standard self-referencing all-traffic ingress rule.
+		sgID := newID("sg")
 		sg := SecurityGroup{
-			ID: newID("sg"), VpcID: v.ID, AccountID: acct, Region: reg, Name: "default", Description: "default VPC security group",
-			Egress: []SGRule{{Protocol: "-1", CidrIP: "0.0.0.0/0"}},
+			ID: sgID, VpcID: v.ID, AccountID: acct, Region: reg, Name: "default", Description: "default VPC security group",
+			Ingress: []SGRule{{Protocol: "-1", SourceSecurityGroupID: sgID}},
+			Egress:  []SGRule{{Protocol: "-1", CidrIP: "0.0.0.0/0"}},
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "sg", sg.ID, sg)
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateVpcResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpc><vpcId>%s</vpcId><ownerId>%s</ownerId><state>available</state><cidrBlock>%s</cidrBlock><dhcpOptionsId>dopt-arena</dhcpOptionsId><instanceTenancy>default</instanceTenancy><isDefault>false</isDefault>%s</vpc></CreateVpcResponse>`, v.ID, xmlEsc(acct), xmlEsc(v.CidrBlock), formatTagSet(v.Tags)))
@@ -631,7 +633,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		allEips, _ := ListTypedByAccount[ElasticIP](ctx, s.store, sid, acct, "eip")
 		var target *ElasticIP
 		for i := range allEips {
-			if (reg != "" && allEips[i].Region != "" && allEips[i].Region != reg) {
+			if reg != "" && allEips[i].Region != "" && allEips[i].Region != reg {
 				continue
 			}
 			if (assocID != "" && allEips[i].AssociationID == assocID) || (pubIP != "" && allEips[i].PublicIP == pubIP) {

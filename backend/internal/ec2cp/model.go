@@ -170,7 +170,7 @@ type Instance struct {
 	UserData              string            `json:"user_data,omitempty"` // base64
 	HttpTokens            string            `json:"http_tokens"`         // required | optional
 	DisableApiTermination bool              `json:"disable_api_termination,omitempty"`
-	State                 string            `json:"state"`               // running, stopped, terminated
+	State                 string            `json:"state"` // running, stopped, terminated
 	ContainerID           string            `json:"container_id,omitempty"`
 	LaunchTime            string            `json:"launch_time,omitempty"`
 	Tags                  map[string]string `json:"tags,omitempty"`
@@ -318,16 +318,16 @@ type TransitGatewayVpcAttachment struct {
 }
 
 type TransitGatewayPeeringAttachment struct {
-	ID                     string            `json:"id"`
-	RequesterTGWID         string            `json:"requester_tgw_id"`
-	RequesterOwnerID       string            `json:"requester_owner_id"`
-	RequesterRegion        string            `json:"requester_region"`
-	AccepterTGWID          string            `json:"accepter_tgw_id"`
-	AccepterOwnerID        string            `json:"accepter_owner_id"`
-	AccepterRegion         string            `json:"accepter_region"`
-	State                  string            `json:"state"` // pendingAcceptance | available | rejected | deleted
-	Tags                   map[string]string `json:"tags,omitempty"`
-	CreatedAt              string            `json:"created_at"`
+	ID               string            `json:"id"`
+	RequesterTGWID   string            `json:"requester_tgw_id"`
+	RequesterOwnerID string            `json:"requester_owner_id"`
+	RequesterRegion  string            `json:"requester_region"`
+	AccepterTGWID    string            `json:"accepter_tgw_id"`
+	AccepterOwnerID  string            `json:"accepter_owner_id"`
+	AccepterRegion   string            `json:"accepter_region"`
+	State            string            `json:"state"` // pendingAcceptance | available | rejected | deleted
+	Tags             map[string]string `json:"tags,omitempty"`
+	CreatedAt        string            `json:"created_at"`
 }
 
 type TransitGatewayRoute struct {

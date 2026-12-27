@@ -76,6 +76,7 @@ bash scripts/verify-ui-parity.sh
 
 ```bash
 ./scripts/verify-terraform.sh
+./scripts/verify-all-scenarios.sh
 ./scripts/verify-m15.sh
 ./scripts/verify-m20.sh
 ./scripts/verify-m1.sh   # and verify-m2.sh .. verify-m14.sh

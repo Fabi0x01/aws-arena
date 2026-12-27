@@ -17,8 +17,8 @@ type ManagedWordsConfig struct {
 
 // WordPolicyConfig configures word filtering on a Guardrail.
 type WordPolicyConfig struct {
-	WordsConfig        []WordConfig         `json:"wordsConfig,omitempty"`
-	ManagedWordLists   []ManagedWordsConfig `json:"managedWordListsConfig,omitempty"`
+	WordsConfig      []WordConfig         `json:"wordsConfig,omitempty"`
+	ManagedWordLists []ManagedWordsConfig `json:"managedWordListsConfig,omitempty"`
 }
 
 // TopicConfig defines a denied topic with name, definition, and optional keywords/examples.

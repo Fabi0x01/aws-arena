@@ -75,9 +75,9 @@ func defaultConsolePreferences() ConsolePreferences {
 			{ID: "resource-summary", ColumnSpan: 2, RowSpan: 3},
 			{ID: "explore-aws", ColumnSpan: 2, RowSpan: 3},
 		},
-		HiddenRegions:    []string{},
-		DefaultRegion:    "us-east-1",
-		RoleHistory:      []json.RawMessage{},
+		HiddenRegions: []string{},
+		DefaultRegion: "us-east-1",
+		RoleHistory:   []json.RawMessage{},
 	}
 }
 

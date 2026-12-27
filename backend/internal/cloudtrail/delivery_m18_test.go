@@ -1059,7 +1059,7 @@ func TestDeliveryCrossRegionBucketLocationAndTrustedServiceWrite(t *testing.T) {
 	extReq := httptest.NewRequest(http.MethodPut, "/eu-audit-bucket/spoofed.json.gz", bytes.NewReader([]byte("x")))
 	extReq.Header.Set("X-Arena-Trusted-Service-Write", "true")
 	extReq.Header.Set("X-Arena-Internal-Call", "true")
-	gateway.SignRequestV4(extReq, []byte("x"), env.caller.AccessKeyID, env.caller.SecretAccessKey, bucketReg, "s3", fixedNow)
+	gateway.SignRequestV4(extReq, []byte("x"), env.caller.AccessKeyID, env.caller.SecretAccessKey, bucketReg, "s3", time.Now().UTC())
 	extRR := httptest.NewRecorder()
 	env.gw.ServeHTTP(extRR, extReq)
 	if extRR.Code != http.StatusForbidden {

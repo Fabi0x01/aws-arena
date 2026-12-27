@@ -2,7 +2,7 @@ id: m15-dva-eventbridge-scheduler-cron
 title: Create Hourly EventBridge Scheduler Job
 domain: Serverless
 difficulty: medium
-cert_tracks: [DVA-C02, SOA-C02]
+cert_tracks: [DVA-C03, SOA-C03]
 estimated_minutes: 15
 summary: Schedule the hourly-billing-sync job using EventBridge Scheduler targeting an SQS queue.
 regions: [us-east-1]

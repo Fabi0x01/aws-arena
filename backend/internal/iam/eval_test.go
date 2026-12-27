@@ -401,7 +401,7 @@ func TestIAMEvalM2RemediationSecurityInvariants(t *testing.T) {
 
 	// 5. Account-scoped S3 resource policy does not apply to another account.
 	_ = store.SetResourcePolicy(ctx, sid, "arn:aws:s3::222222222222:shared", PolicyDoc{
-		Version: "2012-10-17",
+		Version:   "2012-10-17",
 		Statement: []Statement{{Effect: "Deny", Principal: "*", Action: StringOrSlice{"s3:GetObject"}, Resource: StringOrSlice{"arn:aws:s3:::shared/*"}}},
 	})
 	role1 := "arn:aws:iam::111111111111:role/Admin"

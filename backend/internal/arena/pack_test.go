@@ -70,7 +70,7 @@ func TestScenarioPackExportImportRoundTripAndGuards(t *testing.T) {
 	})
 
 	// 1. Export curated pack as YAML.
-	expReq := httptest.NewRequest(http.MethodGet, "/api/arena/packs/export?scope=curated&format=yaml&track=ANS-C01", nil)
+	expReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/arena/packs/export?scope=curated&format=yaml&track=ANS-C01", nil)
 	expRec := httptest.NewRecorder()
 	h.ServeHTTP(expRec, expReq)
 	if expRec.Code != http.StatusOK || expRec.Header().Get("X-Content-Type-Options") != "nosniff" {
@@ -104,7 +104,8 @@ func TestScenarioPackExportImportRoundTripAndGuards(t *testing.T) {
 
 	// 3. Dry-run import of standalone YAML must NOT persist.
 	dryBody, _ := json.Marshal(map[string]any{"format": "yaml", "content": sampleValidYAML, "dry_run": true})
-	dryReq := httptest.NewRequest(http.MethodPost, "/api/arena/packs/import", bytes.NewReader(dryBody))
+	dryReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/arena/packs/import", bytes.NewReader(dryBody))
+	dryReq.Header.Set("Content-Type", "application/json")
 	dryRec := httptest.NewRecorder()
 	h.ServeHTTP(dryRec, dryReq)
 	if dryRec.Code != http.StatusOK {
@@ -116,7 +117,8 @@ func TestScenarioPackExportImportRoundTripAndGuards(t *testing.T) {
 
 	// 4. Real import saves with source=imported and proveout_status=unverified.
 	impBody, _ := json.Marshal(map[string]any{"format": "yaml", "content": sampleValidYAML, "dry_run": false})
-	impReq := httptest.NewRequest(http.MethodPost, "/api/arena/packs/import", bytes.NewReader(impBody))
+	impReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/arena/packs/import", bytes.NewReader(impBody))
+	impReq.Header.Set("Content-Type", "application/json")
 	impRec := httptest.NewRecorder()
 	h.ServeHTTP(impRec, impReq)
 	if impRec.Code != http.StatusCreated {
@@ -128,7 +130,8 @@ func TestScenarioPackExportImportRoundTripAndGuards(t *testing.T) {
 	}
 
 	// 5. Re-importing without overwrite returns 409 skipped.
-	dupReq := httptest.NewRequest(http.MethodPost, "/api/arena/packs/import", bytes.NewReader(impBody))
+	dupReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/arena/packs/import", bytes.NewReader(impBody))
+	dupReq.Header.Set("Content-Type", "application/json")
 	dupRec := httptest.NewRecorder()
 	h.ServeHTTP(dupRec, dupReq)
 	if dupRec.Code != http.StatusConflict {
@@ -136,14 +139,15 @@ func TestScenarioPackExportImportRoundTripAndGuards(t *testing.T) {
 	}
 
 	// 6. Export custom pack as JSON and re-import with overwrite=true.
-	expJSON := httptest.NewRequest(http.MethodGet, "/api/arena/packs/export?scope=custom&format=json", nil)
+	expJSON := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/arena/packs/export?scope=custom&format=json", nil)
 	expJSONRec := httptest.NewRecorder()
 	h.ServeHTTP(expJSONRec, expJSON)
 	if expJSONRec.Code != http.StatusOK || !strings.Contains(expJSONRec.Body.String(), "custom-pack-s3-demo") {
 		t.Fatalf("export JSON failed: %d %s", expJSONRec.Code, expJSONRec.Body.String())
 	}
 	owBody, _ := json.Marshal(map[string]any{"format": "json", "content": expJSONRec.Body.String(), "overwrite": true})
-	owReq := httptest.NewRequest(http.MethodPost, "/api/arena/packs/import", bytes.NewReader(owBody))
+	owReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/arena/packs/import", bytes.NewReader(owBody))
+	owReq.Header.Set("Content-Type", "application/json")
 	owRec := httptest.NewRecorder()
 	h.ServeHTTP(owRec, owReq)
 	if owRec.Code != http.StatusCreated {
@@ -185,7 +189,8 @@ func TestScenarioPackExportImportRoundTripAndGuards(t *testing.T) {
 	}
 
 	// 10. Empty envelope content returns 400 with clear message.
-	emptyEnv := httptest.NewRequest(http.MethodPost, "/api/arena/packs/import", bytes.NewBufferString(`{"format":"yaml","content":"","dry_run":true}`))
+	emptyEnv := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/arena/packs/import", bytes.NewBufferString(`{"format":"yaml","content":"","dry_run":true}`))
+	emptyEnv.Header.Set("Content-Type", "application/json")
 	emptyRec := httptest.NewRecorder()
 	h.ServeHTTP(emptyRec, emptyEnv)
 	if emptyRec.Code != http.StatusBadRequest || !strings.Contains(emptyRec.Body.String(), "empty") {
@@ -202,7 +207,8 @@ func TestScenarioPackExportImportRoundTripAndGuards(t *testing.T) {
 		},
 	})
 	partBody, _ := json.Marshal(map[string]any{"format": "json", "content": string(partialJSON), "overwrite": true})
-	partReq := httptest.NewRequest(http.MethodPost, "/api/arena/packs/import", bytes.NewReader(partBody))
+	partReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/arena/packs/import", bytes.NewReader(partBody))
+	partReq.Header.Set("Content-Type", "application/json")
 	partRec := httptest.NewRecorder()
 	h.ServeHTTP(partRec, partReq)
 	if partRec.Code != http.StatusMultiStatus {
@@ -211,7 +217,8 @@ func TestScenarioPackExportImportRoundTripAndGuards(t *testing.T) {
 
 	// 12. >4 MiB payload returns 413.
 	huge := bytes.Repeat([]byte("a"), (4<<20)+10)
-	hugeReq := httptest.NewRequest(http.MethodPost, "/api/arena/packs/import", bytes.NewReader(huge))
+	hugeReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/arena/packs/import", bytes.NewReader(huge))
+	hugeReq.Header.Set("Content-Type", "application/json")
 	hugeRec := httptest.NewRecorder()
 	h.ServeHTTP(hugeRec, hugeReq)
 	if hugeRec.Code != http.StatusRequestEntityTooLarge {

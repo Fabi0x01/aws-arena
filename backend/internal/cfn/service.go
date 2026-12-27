@@ -325,14 +325,14 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 			return true
 		}
 		_ = s.store.AppendEvent(ctx, sid, &StackEvent{
-			EventId:           uuidLike(),
-			StackId:           stackID,
-			StackName:         name,
-			LogicalResourceId: name,
+			EventId:            uuidLike(),
+			StackId:            stackID,
+			StackName:          name,
+			LogicalResourceId:  name,
 			PhysicalResourceId: stackID,
-			ResourceType:      "AWS::CloudFormation::Stack",
-			ResourceStatus:    "CREATE_IN_PROGRESS",
-			Timestamp:         now,
+			ResourceType:       "AWS::CloudFormation::Stack",
+			ResourceStatus:     "CREATE_IN_PROGRESS",
+			Timestamp:          now,
 		})
 		s.executeCreateOrUpdate(ctx, caller, st, tpl, false)
 		writeCFNXML(w, http.StatusOK, "CreateStack", fmt.Sprintf(`<StackId>%s</StackId>`, xmlEsc(stackID)))

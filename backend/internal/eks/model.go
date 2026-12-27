@@ -96,19 +96,19 @@ type ScalingConfig struct {
 }
 
 type Nodegroup struct {
-	NodegroupName string        `json:"nodegroupName"`
-	NodegroupArn  string        `json:"nodegroupArn"`
-	ClusterName   string        `json:"clusterName"`
-	Version       string        `json:"version"`
-	Status        string        `json:"status"`
-	ScalingConfig ScalingConfig `json:"scalingConfig"`
-	InstanceTypes []string      `json:"instanceTypes,omitempty"`
-	Subnets       []string      `json:"subnets,omitempty"`
+	NodegroupName string            `json:"nodegroupName"`
+	NodegroupArn  string            `json:"nodegroupArn"`
+	ClusterName   string            `json:"clusterName"`
+	Version       string            `json:"version"`
+	Status        string            `json:"status"`
+	ScalingConfig ScalingConfig     `json:"scalingConfig"`
+	InstanceTypes []string          `json:"instanceTypes,omitempty"`
+	Subnets       []string          `json:"subnets,omitempty"`
 	NodeRole      string            `json:"nodeRole"`
 	Tags          map[string]string `json:"tags,omitempty"`
 	CreatedAt     float64           `json:"createdAt"`
-	AccountID     string        `json:"-"`
-	Region        string        `json:"-"`
+	AccountID     string            `json:"-"`
+	Region        string            `json:"-"`
 }
 
 type AccessEntry struct {

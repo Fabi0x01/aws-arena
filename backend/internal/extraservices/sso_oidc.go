@@ -68,10 +68,10 @@ func (s *SSOOIDCService) SetRoleAssumer(fn SSORoleAssumer) {
 	s.mu.Unlock()
 }
 
-func (s *SSOOIDCService) validateBearerIfPresent(ctx context.Context, sid, acct, reg string, r *http.Request) bool {
+func (s *SSOOIDCService) requireValidBearer(ctx context.Context, sid, acct, reg string, r *http.Request) bool {
 	tok := strings.TrimSpace(r.Header.Get("x-amz-sso_bearer_token"))
 	if tok == "" {
-		return true
+		return false
 	}
 	var rec map[string]any
 	if ok, err := s.store.Get(ctx, sid, acct, reg, kindOIDCToken, tok, &rec); err != nil || !ok {
@@ -177,7 +177,7 @@ func (s *SSOOIDCService) HandleAWS(w http.ResponseWriter, r *http.Request, p *ga
 		return true
 
 	case "ListAccounts":
-		if !s.validateBearerIfPresent(ctx, sid, acct, reg, r) {
+		if !s.requireValidBearer(ctx, sid, acct, reg, r) {
 			writeRESTJSON(w, http.StatusUnauthorized, map[string]any{"message": "Invalid or expired SSO bearer token"})
 			return true
 		}
@@ -198,7 +198,7 @@ func (s *SSOOIDCService) HandleAWS(w http.ResponseWriter, r *http.Request, p *ga
 		return true
 
 	case "ListAccountRoles":
-		if !s.validateBearerIfPresent(ctx, sid, acct, reg, r) {
+		if !s.requireValidBearer(ctx, sid, acct, reg, r) {
 			writeRESTJSON(w, http.StatusUnauthorized, map[string]any{"message": "Invalid or expired SSO bearer token"})
 			return true
 		}
@@ -223,7 +223,7 @@ func (s *SSOOIDCService) HandleAWS(w http.ResponseWriter, r *http.Request, p *ga
 		return true
 
 	case "GetRoleCredentials":
-		if !s.validateBearerIfPresent(ctx, sid, acct, reg, r) {
+		if !s.requireValidBearer(ctx, sid, acct, reg, r) {
 			writeRESTJSON(w, http.StatusUnauthorized, map[string]any{"message": "Invalid or expired SSO bearer token"})
 			return true
 		}
@@ -255,15 +255,7 @@ func (s *SSOOIDCService) HandleAWS(w http.ResponseWriter, r *http.Request, p *ga
 				return true
 			}
 		}
-		nowMs := time.Now().UTC().Add(time.Hour).UnixMilli()
-		writeRESTJSON(w, http.StatusOK, map[string]any{
-			"roleCredentials": map[string]any{
-				"accessKeyId":     "ASIA" + randHex(8),
-				"secretAccessKey": randHex(20),
-				"sessionToken":    "arena-sso-" + randHex(16),
-				"expiration":      nowMs,
-			},
-		})
+		writeRESTJSON(w, http.StatusForbidden, map[string]any{"message": "Access denied assuming SSO role"})
 		return true
 
 	case "Logout":

@@ -481,26 +481,26 @@ func TestSnapshotCreateListRestoreDeleteAndGuards(t *testing.T) {
 		CLIEnv: func(s *Session) string { return "export TEST_AK=AKIA-FROM-HOOK" },
 	})
 	rr := httptest.NewRecorder()
-	api.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/arena/sessions/"+sessB.ID+"/snapshots", nil))
+	api.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/arena/sessions/"+sessB.ID+"/snapshots", nil))
 	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), meta.ID) || strings.Contains(rr.Body.String(), "payload_gz") {
 		t.Fatalf("unexpected GET snapshots response: %d %s", rr.Code, rr.Body.String())
 	}
 
 	// Pause + Resume via HTTP API returns cli_env from APIOptions.CLIEnv.
 	rr = httptest.NewRecorder()
-	api.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/arena/sessions/current/pause", nil))
+	api.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/arena/sessions/current/pause", nil))
 	if rr.Code != http.StatusOK {
 		t.Fatalf("POST pause failed: %d %s", rr.Code, rr.Body.String())
 	}
 	rr = httptest.NewRecorder()
-	api.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/arena/sessions/"+sessB.ID+"/resume", nil))
+	api.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/arena/sessions/"+sessB.ID+"/resume", nil))
 	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "AKIA-FROM-HOOK") {
 		t.Fatalf("POST resume failed: %d %s", rr.Code, rr.Body.String())
 	}
 
 	// DELETE snapshot via HTTP API.
 	rr = httptest.NewRecorder()
-	api.ServeHTTP(rr, httptest.NewRequest(http.MethodDelete, "/api/arena/sessions/"+sessB.ID+"/snapshots/"+meta.ID, nil))
+	api.ServeHTTP(rr, httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:8080/api/arena/sessions/"+sessB.ID+"/snapshots/"+meta.ID, nil))
 	if rr.Code != http.StatusOK {
 		t.Fatalf("DELETE snapshot failed: %d %s", rr.Code, rr.Body.String())
 	}
@@ -519,7 +519,7 @@ func TestDeleteCurrentGuardForPersistentSession(t *testing.T) {
 
 	// Without ?force=true -> 409 Conflict, session stays active.
 	rr := httptest.NewRecorder()
-	api.ServeHTTP(rr, httptest.NewRequest(http.MethodDelete, "/api/arena/sessions/current", nil))
+	api.ServeHTTP(rr, httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:8080/api/arena/sessions/current", nil))
 	if rr.Code != http.StatusConflict {
 		t.Fatalf("expected 409 Conflict for persistent DELETE /current, got %d %s", rr.Code, rr.Body.String())
 	}
@@ -529,7 +529,7 @@ func TestDeleteCurrentGuardForPersistentSession(t *testing.T) {
 
 	// With ?force=true -> 200 OK, session stopped.
 	rr = httptest.NewRecorder()
-	api.ServeHTTP(rr, httptest.NewRequest(http.MethodDelete, "/api/arena/sessions/current?force=true", nil))
+	api.ServeHTTP(rr, httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:8080/api/arena/sessions/current?force=true", nil))
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK for DELETE /current?force=true, got %d %s", rr.Code, rr.Body.String())
 	}
@@ -934,7 +934,8 @@ func TestStopSessionCheckedAndAPI409(t *testing.T) {
 
 	h := NewAPIHandler(sm, nil, nil)
 	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, httptest.NewRequest(http.MethodDelete, "/api/arena/sessions/current", nil))
+	delReq := httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:8080/api/arena/sessions/current", nil)
+	h.ServeHTTP(rr, delReq)
 	if rr.Code != http.StatusConflict {
 		t.Fatalf("expected 409 Conflict from DELETE /api/arena/sessions/current on persistent session, got %d %s", rr.Code, rr.Body.String())
 	}

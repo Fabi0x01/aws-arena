@@ -1,12 +1,14 @@
 package extraservices
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
@@ -24,19 +26,39 @@ func TestB6ExtraServicesEndToEnd(t *testing.T) {
 
 	// SSO OIDC + Portal login flow
 	ssoSvc := NewSSOOIDCService(st)
-	call := func(h gateway.ServiceHandler, svc, op, path, body string) string {
+	ssoSvc.SetRoleAssumer(func(_ context.Context, _, targetAcct, _ string) (*sts.CallerIdentity, error) {
+		return &sts.CallerIdentity{
+			AccountID:       targetAcct,
+			AccessKeyID:     "ASIATESTEXTRA123456",
+			SecretAccessKey: "secret",
+			SessionToken:    "tok",
+			ExpiresAt:       time.Now().UTC().Add(time.Hour),
+		}, nil
+	})
+	call := func(h gateway.ServiceHandler, svc, op, path, body string, hdrs ...map[string]string) string {
 		rr := httptest.NewRecorder()
-		h.HandleAWS(rr, httptest.NewRequest(http.MethodPost, path, nil), &gateway.ParsedRequest{Service: svc, Operation: op, Region: "us-east-1", RawBody: []byte(body)}, caller)
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		for _, hm := range hdrs {
+			for k, v := range hm {
+				req.Header.Set(k, v)
+			}
+		}
+		h.HandleAWS(rr, req, &gateway.ParsedRequest{Service: svc, Operation: op, Region: "us-east-1", RawBody: []byte(body)}, caller)
 		if rr.Code != http.StatusOK && rr.Code != http.StatusCreated {
 			t.Fatalf("%s.%s failed: %d %s", svc, op, rr.Code, rr.Body.String())
 		}
 		return rr.Body.String()
 	}
 	call(ssoSvc, "sso-oidc", "RegisterClient", "/client/register", `{"clientName":"cli","clientType":"public"}`)
-	if out := call(ssoSvc, "sso-oidc", "CreateToken", "/token", `{}`); !strings.Contains(out, "accessToken") {
-		t.Fatalf("expected accessToken: %s", out)
+	tokOut := call(ssoSvc, "sso-oidc", "CreateToken", "/token", `{}`)
+	if !strings.Contains(tokOut, "accessToken") {
+		t.Fatalf("expected accessToken: %s", tokOut)
 	}
-	if out := call(ssoSvc, "portal.sso", "GetRoleCredentials", "/federation/credentials", `{}`); !strings.Contains(out, "ASIA") {
+	var tokResp struct {
+		AccessToken string `json:"accessToken"`
+	}
+	_ = json.Unmarshal([]byte(tokOut), &tokResp)
+	if out := call(ssoSvc, "portal.sso", "GetRoleCredentials", "/federation/credentials", `{}`, map[string]string{"x-amz-sso_bearer_token": tokResp.AccessToken}); !strings.Contains(out, "ASIA") {
 		t.Fatalf("expected ASIA creds: %s", out)
 	}
 

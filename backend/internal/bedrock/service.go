@@ -78,10 +78,10 @@ type InferenceProfile struct {
 
 // LoggingConfig stores ModelInvocationLoggingConfiguration.
 type LoggingConfig struct {
-	CloudWatchConfig        map[string]any `json:"cloudWatchConfig,omitempty"`
-	S3Config                map[string]any `json:"s3Config,omitempty"`
-	TextDataDeliveryEnabled bool           `json:"textDataDeliveryEnabled,omitempty"`
-	ImageDataDeliveryEnabled bool          `json:"imageDataDeliveryEnabled,omitempty"`
+	CloudWatchConfig         map[string]any `json:"cloudWatchConfig,omitempty"`
+	S3Config                 map[string]any `json:"s3Config,omitempty"`
+	TextDataDeliveryEnabled  bool           `json:"textDataDeliveryEnabled,omitempty"`
+	ImageDataDeliveryEnabled bool           `json:"imageDataDeliveryEnabled,omitempty"`
 }
 
 // Service implements Amazon Bedrock control-plane and Bedrock Runtime data-plane ops.

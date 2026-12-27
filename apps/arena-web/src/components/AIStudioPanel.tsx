@@ -47,7 +47,7 @@ const DIFFICULTIES = [
   { label: "hard", value: "hard" },
 ];
 
-const TRACK_OPTIONS = ["SAA-C03", "SOA-C02", "DVA-C02", "SAP-C02", "SCS-C02", "ANS-C01"].map((t) => ({
+const TRACK_OPTIONS = ["SAA-C03", "SOA-C03", "DVA-C03", "SAP-C03", "SCS-C03", "ANS-C01"].map((t) => ({
   label: t,
   value: t,
 }));

@@ -2,7 +2,7 @@ id: m15-dva-stepfunctions-workflow
 title: Deploy Order Fulfillment Step Functions State Machine
 domain: Serverless
 difficulty: easy
-cert_tracks: [DVA-C02, SAA-C03]
+cert_tracks: [DVA-C03, SAA-C03]
 estimated_minutes: 10
 summary: Create the order-fulfillment-sm Step Functions state machine using ArenaStatesRole.
 regions: [us-east-1]

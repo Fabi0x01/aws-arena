@@ -38,21 +38,21 @@ type Analyzer struct {
 }
 
 type Finding struct {
-	Id             string            `json:"id"`
-	AnalyzerArn    string            `json:"_analyzerArn"`
-	Principal      map[string]string `json:"principal"`
-	Action         []string          `json:"action"`
-	Resource       string            `json:"resource"`
-	ResourceType   string            `json:"resourceType"`
-	ResourceOwner  string            `json:"resourceOwnerAccount"`
-	Condition      map[string]string `json:"condition,omitempty"`
-	IsPublic       bool              `json:"isPublic"`
-	Status         string            `json:"status"` // ACTIVE, ARCHIVED, RESOLVED
-	CreatedAt      string            `json:"createdAt"`
-	AnalyzedAt     string            `json:"analyzedAt"`
-	UpdatedAt      string            `json:"updatedAt"`
-	Error          string            `json:"error,omitempty"`
-	Sources        []map[string]any  `json:"sources,omitempty"`
+	Id            string            `json:"id"`
+	AnalyzerArn   string            `json:"_analyzerArn"`
+	Principal     map[string]string `json:"principal"`
+	Action        []string          `json:"action"`
+	Resource      string            `json:"resource"`
+	ResourceType  string            `json:"resourceType"`
+	ResourceOwner string            `json:"resourceOwnerAccount"`
+	Condition     map[string]string `json:"condition,omitempty"`
+	IsPublic      bool              `json:"isPublic"`
+	Status        string            `json:"status"` // ACTIVE, ARCHIVED, RESOLVED
+	CreatedAt     string            `json:"createdAt"`
+	AnalyzedAt    string            `json:"analyzedAt"`
+	UpdatedAt     string            `json:"updatedAt"`
+	Error         string            `json:"error,omitempty"`
+	Sources       []map[string]any  `json:"sources,omitempty"`
 }
 
 type PolicyFinding struct {

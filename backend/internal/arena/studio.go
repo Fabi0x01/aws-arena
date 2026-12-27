@@ -420,7 +420,9 @@ func (p *httpLLMProvider) Generate(ctx context.Context, systemPrompt, userPrompt
 			var out struct {
 				Candidates []struct {
 					Content struct {
-						Parts []struct{ Text string `json:"text"` } `json:"parts"`
+						Parts []struct {
+							Text string `json:"text"`
+						} `json:"parts"`
 					} `json:"content"`
 				} `json:"candidates"`
 			}
@@ -449,7 +451,9 @@ func (p *httpLLMProvider) Generate(ctx context.Context, systemPrompt, userPrompt
 		req.Header.Set("anthropic-version", "2023-06-01")
 		return doLLMRequest(p.client, req, func(raw []byte) (string, error) {
 			var out struct {
-				Content []struct{ Text string `json:"text"` } `json:"content"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
 			}
 			if err := json.Unmarshal(raw, &out); err != nil || len(out.Content) == 0 {
 				return "", fmt.Errorf("unexpected Anthropic response")
@@ -489,7 +493,9 @@ func (p *httpLLMProvider) Generate(ctx context.Context, systemPrompt, userPrompt
 		return doLLMRequest(p.client, req, func(raw []byte) (string, error) {
 			var out struct {
 				Choices []struct {
-					Message struct{ Content string `json:"content"` } `json:"message"`
+					Message struct {
+						Content string `json:"content"`
+					} `json:"message"`
 				} `json:"choices"`
 			}
 			if err := json.Unmarshal(raw, &out); err != nil || len(out.Choices) == 0 {

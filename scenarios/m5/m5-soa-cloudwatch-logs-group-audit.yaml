@@ -2,7 +2,7 @@ id: m5-soa-cloudwatch-logs-group-audit
 title: Create Missing CloudWatch Log Group for App Audits
 domain: Operations
 difficulty: easy
-cert_tracks: [SOA-C02]
+cert_tracks: [SOA-C03]
 estimated_minutes: 10
 summary: Provision the /aws/app/orders CloudWatch log group and verify CloudTrail audit event recording.
 regions: [us-east-1]

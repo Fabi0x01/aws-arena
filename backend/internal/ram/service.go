@@ -26,7 +26,7 @@ func NewService(d *db.Store, orgsStore *orgs.Store) *Service {
 	return &Service{store: NewStore(d), orgsStore: orgsStore}
 }
 
-func (s *Service) Store() *Store                  { return s.store }
+func (s *Service) Store() *Store                    { return s.store }
 func (s *Service) Resolver() ec2cp.RAMShareResolver { return &resolver{svc: s} }
 
 type resolver struct {

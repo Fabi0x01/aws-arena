@@ -27,10 +27,10 @@ All published host ports bind exclusively to `127.0.0.1` (`:8080` Portal/Console
 
 ## 2. Recommended Certification Study Loop
 
-1. **Read the Study Guide** (`http://localhost:8080` → **Study Guides & FSRS** → *Study Guides*): pick your target track (`SAA-C03`, `SOA-C02`, `DVA-C02`, `SAP-C02`, `SCS-C02`, or `ANS-C01`), review the domain weights, Architecture Decision Table, and CLI cheatsheet.
+1. **Read the Study Guide** (`http://localhost:8080` → **Study Guides & FSRS** → *Study Guides*): pick your target track (`SAA-C03`, `SOA-C03` CloudOps, `DVA-C03`, `SAP-C03`, `SCS-C03`, or `ANS-C01`), review the domain weights, Architecture Decision Table, and CLI cheatsheet. Legacy codes (`SOA-C02`, `DVA-C02`, `SAP-C02`, `SCS-C02`) alias automatically.
 2. **Drill Daily FSRS Flashcards** (*Daily FSRS Queue*): reveal answers and rate honestly (`Again`, `Hard`, `Good`, `Easy`). Review schedules persist in SQLite (`fsrs_cards` & `fsrs_review_logs`).
-3. **Solve Hands-On Broken Labs** (**Scenario Bank**): select your target certification track first (each track has at least 20 labs out of 80 total — or click **Browse All Labs**), launch a lab, open the per-session Cloud Console (`http://<session-id>.console.localhost:8080`) or copy the `CLI Environment` block, diagnose and fix the issue, then click **Check**.
-4. **Take a Timed Mock Exam** (**Exam Simulator**): choose your certification track and pick one of the **4 disjoint 12-question exam variants** (`Exam 1`–`Exam 4`) or `All Variants (Mixed)` (288 original questions total). Answers are withheld server-side until submission. After submitting, review domain breakdowns, explanations, and jump directly into linked labs for missed questions.
+3. **Solve Guided & Troubleshooting Labs** (**Scenario Bank**): select your target certification track first (each track has at least 20 labs out of 80 total — or click **Browse All Labs**), launch a lab, open the per-session Cloud Console (`http://<session-id>.console.localhost:8080`) or copy the `CLI Environment` block, fix or build the required state, then click **Check**.
+4. **Take a Practice Quiz Set** (**Exam Simulator**): choose your certification track and pick one of the **4 disjoint 12-question practice sets** (`Exam 1`–`Exam 4`) or `All Variants (Mixed)` (288 original questions total). Option order is shuffled per attempt and answers are withheld server-side until submission. Note that these are 12-question practice quizzes (not full 65-question / 130-minute AWS exams).
 
 ## 3. Using the AWS CLI, HTTPS & Terraform
 

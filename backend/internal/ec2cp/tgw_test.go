@@ -57,10 +57,10 @@ func TestLaunchTemplatesAndTransitGateway(t *testing.T) {
 
 	// 1. Launch Template CRUD + versioning.
 	rec := call(c1, "CreateLaunchTemplate", url.Values{
-		"LaunchTemplateName":                    {"web-lt"},
-		"LaunchTemplateData.ImageId":            {"ami-ubuntu"},
-		"LaunchTemplateData.InstanceType":       {"t3.small"},
-		"LaunchTemplateData.SecurityGroupId.1":  {"sg-1"},
+		"LaunchTemplateName":                        {"web-lt"},
+		"LaunchTemplateData.ImageId":                {"ami-ubuntu"},
+		"LaunchTemplateData.InstanceType":           {"t3.small"},
+		"LaunchTemplateData.SecurityGroupId.1":      {"sg-1"},
 		"LaunchTemplateData.IamInstanceProfile.Arn": {"arn:aws:iam::111111111111:instance-profile/web"},
 	})
 	if rec.Code != http.StatusOK {

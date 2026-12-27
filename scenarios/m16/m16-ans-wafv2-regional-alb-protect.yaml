@@ -2,7 +2,7 @@ id: m16-ans-wafv2-regional-alb-protect
 title: Protect Edge API Load Balancer with Regional WAFv2 Web ACL
 domain: Networking
 difficulty: medium
-cert_tracks: [ANS-C01, SCS-C02]
+cert_tracks: [ANS-C01, SCS-C03]
 estimated_minutes: 15
 summary: Attach the regional WAFv2 Web ACL api-shield-acl to the api-edge-alb Application Load Balancer.
 regions: [us-east-1]

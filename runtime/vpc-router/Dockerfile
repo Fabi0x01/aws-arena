@@ -4,7 +4,7 @@ COPY backend/go.mod backend/go.sum ./
 COPY backend/cmd/vpc-agent ./cmd/vpc-agent
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/vpc-agent ./cmd/vpc-agent
 
-FROM alpine:3.21
+FROM alpine:3.23
 
 RUN apk add --no-cache \
       iproute2 \

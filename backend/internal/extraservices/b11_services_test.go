@@ -78,7 +78,7 @@ func TestB11FiveNewServicesEndToEnd(t *testing.T) {
 	callJSON("swf", "RespondDecisionTaskCompleted", map[string]any{
 		"taskToken": dt1["taskToken"],
 		"decisions": []map[string]any{{
-			"decisionType": "ScheduleActivityTask",
+			"decisionType":                           "ScheduleActivityTask",
 			"scheduleActivityTaskDecisionAttributes": map[string]any{"activityId": "a1", "activityType": map[string]string{"name": "charge", "version": "1.0"}, "input": "{}"},
 		}},
 	})

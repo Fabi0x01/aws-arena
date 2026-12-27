@@ -18,24 +18,24 @@ import (
 
 // ContainerSpec describes a container launched by AWS Arena.
 type ContainerSpec struct {
-	Name        string
-	Image       string
-	Entrypoint  []string
-	Cmd         []string
-	Env         []string
-	Labels      map[string]string
-	Network     string
-	NetworkMode string
-	IP          string
-	DNS         []string
-	CapDrop     []string
-	CapAdd      []string
-	SecurityOpt []string
-	ReadOnly    bool
-	Tmpfs       map[string]string
-	Binds       []string
-	CPUs        float64
-	MemoryBytes int64
+	Name         string
+	Image        string
+	Entrypoint   []string
+	Cmd          []string
+	Env          []string
+	Labels       map[string]string
+	Network      string
+	NetworkMode  string
+	IP           string
+	DNS          []string
+	CapDrop      []string
+	CapAdd       []string
+	SecurityOpt  []string
+	ReadOnly     bool
+	Tmpfs        map[string]string
+	Binds        []string
+	CPUs         float64
+	MemoryBytes  int64
 	PidsLimit    int64
 	ExtraHosts   []string
 	Sysctls      map[string]string

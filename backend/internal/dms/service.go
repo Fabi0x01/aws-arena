@@ -64,11 +64,11 @@ type Connection struct {
 }
 
 type TableStat struct {
-	SchemaName   string `json:"SchemaName"`
-	TableName    string `json:"TableName"`
-	Inserts      int64  `json:"Inserts"`
-	FullLoadRows int64  `json:"FullLoadRows"`
-	TableState   string `json:"TableState"`
+	SchemaName     string  `json:"SchemaName"`
+	TableName      string  `json:"TableName"`
+	Inserts        int64   `json:"Inserts"`
+	FullLoadRows   int64   `json:"FullLoadRows"`
+	TableState     string  `json:"TableState"`
 	LastUpdateTime float64 `json:"LastUpdateTime"`
 }
 
@@ -216,7 +216,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DeleteReplicationInstance":
-		var req struct{ ReplicationInstanceArn string `json:"ReplicationInstanceArn"` }
+		var req struct {
+			ReplicationInstanceArn string `json:"ReplicationInstanceArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		id := lastSeg(req.ReplicationInstanceArn, ":")
 		s.del(ctx, sid, acct, reg, kindInstance, id)
@@ -297,7 +299,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DeleteEndpoint":
-		var req struct{ EndpointArn string `json:"EndpointArn"` }
+		var req struct {
+			EndpointArn string `json:"EndpointArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		s.del(ctx, sid, acct, reg, kindEndpoint, lastSeg(req.EndpointArn, ":"))
 		writeJSON(w, 200, map[string]any{"Endpoint": map[string]any{"EndpointArn": req.EndpointArn}})
@@ -382,7 +386,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "StartReplicationTask":
-		var req struct{ ReplicationTaskArn string `json:"ReplicationTaskArn"` }
+		var req struct {
+			ReplicationTaskArn string `json:"ReplicationTaskArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		id := lastSeg(req.ReplicationTaskArn, ":")
 		var task ReplicationTask
@@ -404,7 +410,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 				code, body, err := s.callGW(ctx, sid, reg, "s3", http.MethodGet, "/"+url.PathEscape(srcB)+"?list-type=2", nil)
 				if err == nil && code < 300 {
 					var lr struct {
-						Contents []struct{ Key string `xml:"Key"` } `xml:"Contents"`
+						Contents []struct {
+							Key string `xml:"Key"`
+						} `xml:"Contents"`
 					}
 					_ = xml.Unmarshal(body, &lr)
 					perTable := map[string]int64{}
@@ -457,7 +465,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "StopReplicationTask":
-		var req struct{ ReplicationTaskArn string `json:"ReplicationTaskArn"` }
+		var req struct {
+			ReplicationTaskArn string `json:"ReplicationTaskArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		id := lastSeg(req.ReplicationTaskArn, ":")
 		var task ReplicationTask
@@ -469,7 +479,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DeleteReplicationTask":
-		var req struct{ ReplicationTaskArn string `json:"ReplicationTaskArn"` }
+		var req struct {
+			ReplicationTaskArn string `json:"ReplicationTaskArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		id := lastSeg(req.ReplicationTaskArn, ":")
 		s.del(ctx, sid, acct, reg, kindTask, id)
@@ -478,7 +490,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DescribeTableStatistics":
-		var req struct{ ReplicationTaskArn string `json:"ReplicationTaskArn"` }
+		var req struct {
+			ReplicationTaskArn string `json:"ReplicationTaskArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var stats []TableStat
 		s.get(ctx, sid, acct, reg, kindStats, lastSeg(req.ReplicationTaskArn, ":"), &stats)

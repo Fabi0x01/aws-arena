@@ -112,9 +112,9 @@ func NewService(store *Store, iamStore *iam.Store, eval *iam.Evaluator, dataDir,
 	return s
 }
 
-func (s *Service) Store() *Store                  { return s.store }
-func (s *Service) Endpoint() string               { return s.endpoint }
-func (s *Service) RegistryHandler() http.Handler  { return s.registryServer }
+func (s *Service) Store() *Store                 { return s.store }
+func (s *Service) Endpoint() string              { return s.endpoint }
+func (s *Service) RegistryHandler() http.Handler { return s.registryServer }
 
 func (s *Service) SetSCPLookup(fn SCPLookupFunc) {
 	s.tokensMu.Lock()

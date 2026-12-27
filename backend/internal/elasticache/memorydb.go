@@ -25,19 +25,19 @@ const (
 )
 
 type MemoryDBCluster struct {
-	Name             string   `json:"Name"`
-	ARN              string   `json:"ARN"`
-	Description      string   `json:"Description,omitempty"`
-	Status           string   `json:"Status"`
-	NodeType         string   `json:"NodeType"`
-	NumberOfShards   int      `json:"NumberOfShards"`
-	Engine           string   `json:"Engine"`
-	EngineVersion    string   `json:"EngineVersion"`
-	ACLName          string   `json:"ACLName"`
-	SubnetGroupName  string   `json:"SubnetGroupName,omitempty"`
-	SecurityGroupIds []string `json:"SecurityGroupIds,omitempty"`
-	ClusterEndpoint  string   `json:"ClusterEndpointAddress"`
-	Port             int      `json:"Port"`
+	Name              string   `json:"Name"`
+	ARN               string   `json:"ARN"`
+	Description       string   `json:"Description,omitempty"`
+	Status            string   `json:"Status"`
+	NodeType          string   `json:"NodeType"`
+	NumberOfShards    int      `json:"NumberOfShards"`
+	Engine            string   `json:"Engine"`
+	EngineVersion     string   `json:"EngineVersion"`
+	ACLName           string   `json:"ACLName"`
+	SubnetGroupName   string   `json:"SubnetGroupName,omitempty"`
+	SecurityGroupIds  []string `json:"SecurityGroupIds,omitempty"`
+	ClusterEndpoint   string   `json:"ClusterEndpointAddress"`
+	Port              int      `json:"Port"`
 	TLSEnabled        bool     `json:"TLSEnabled"`
 	VpcId             string   `json:"VpcId,omitempty"`
 	SubnetId          string   `json:"SubnetId,omitempty"`

@@ -2,7 +2,7 @@ id: m16-sap-firehose-glue-lake
 title: Build Serverless Data Lake Ingestion with Firehose and Glue Catalog
 domain: Analytics
 difficulty: medium
-cert_tracks: [SAP-C02, SAA-C03]
+cert_tracks: [SAP-C03, SAA-C03]
 estimated_minutes: 15
 summary: Create Firehose delivery stream clickstream-lake-fh delivering to S3 and define the click_events Glue table.
 regions: [us-east-1]

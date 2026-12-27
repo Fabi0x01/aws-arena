@@ -23,12 +23,19 @@ COPY backend/ ./
 RUN CGO_ENABLED=0 go build -o /out/aws-arena ./cmd/aws-arena
 
 # Stage 4: minimal runtime image
-FROM alpine:3.21
+FROM alpine:3.23
 ARG TARGETARCH
 RUN apk add --no-cache ca-certificates docker-cli curl git \
+ && case "${TARGETARCH}" in \
+      amd64) KIND_SHA="eb244cbafcc157dff60cf68693c14c9a75c4e6e6fedaf9cd71c58117cb93e3fa"; KUBECTL_SHA="a2e984a18a0c063279d692533031c1eff93a262afcc0afdc517375432d060989" ;; \
+      arm64) KIND_SHA="8e1014e87c34901cc422a1445866835d1e666f2a61301c27e722bdeab5a1f7e4"; KUBECTL_SHA="58f82f9fe796c375c5c4b8439850b0f3f4d401a52434052f2df46035a8789e25" ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
  && curl -fsSL "https://kind.sigs.k8s.io/dl/v0.31.0/kind-linux-${TARGETARCH}" -o /usr/local/bin/kind \
+ && echo "${KIND_SHA}  /usr/local/bin/kind" | sha256sum -c - \
  && chmod +x /usr/local/bin/kind \
  && curl -fsSL "https://dl.k8s.io/release/v1.35.0/bin/linux/${TARGETARCH}/kubectl" -o /usr/local/bin/kubectl \
+ && echo "${KUBECTL_SHA}  /usr/local/bin/kubectl" | sha256sum -c - \
  && chmod +x /usr/local/bin/kubectl
 WORKDIR /app
 COPY --from=go-build /out/aws-arena /usr/local/bin/aws-arena

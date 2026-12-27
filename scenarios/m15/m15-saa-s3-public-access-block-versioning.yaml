@@ -2,7 +2,7 @@ id: m15-saa-s3-public-access-block-versioning
 title: Harden S3 Bucket with Block Public Access and Versioning
 domain: Storage
 difficulty: easy
-cert_tracks: [SAA-C03, SCS-C02]
+cert_tracks: [SAA-C03, SCS-C03]
 estimated_minutes: 10
 summary: Enable S3 Block Public Access and Versioning on the compliance archive bucket.
 regions: [us-east-1]

@@ -2,7 +2,7 @@ id: m16-sap-efs-shared-posix-tier
 title: Remediate Shared EFS Mount Target Security Group and Access Point
 domain: Storage
 difficulty: medium
-cert_tracks: [SAP-C02, SAA-C03]
+cert_tracks: [SAP-C03, SAA-C03]
 estimated_minutes: 15
 summary: Reassign the EFS mount target to the TCP/2049 Security Group and create a POSIX Access Point rooted at /shared.
 regions: [us-east-1]

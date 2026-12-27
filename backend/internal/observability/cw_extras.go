@@ -182,17 +182,17 @@ func BuildCloudTrailDigest(acct, reg, bucket, key string, logBytes []byte, prevH
 	hashHex := hex.EncodeToString(sum[:])
 	now := time.Now().UTC().Format(time.RFC3339)
 	doc := map[string]any{
-		"awsAccountId":           acct,
-		"digestStartTime":        now,
-		"digestEndTime":          now,
-		"digestS3Bucket":         bucket,
+		"awsAccountId":            acct,
+		"digestStartTime":         now,
+		"digestEndTime":           now,
+		"digestS3Bucket":          bucket,
 		"previousDigestHashValue": prevHash,
-		"hashAlgorithm":          "SHA-256",
+		"hashAlgorithm":           "SHA-256",
 		"logFiles": []map[string]any{
 			{
-				"s3Bucket":  bucket,
-				"s3Object":  key,
-				"hashValue": hashHex,
+				"s3Bucket":      bucket,
+				"s3Object":      key,
+				"hashValue":     hashHex,
 				"hashAlgorithm": "SHA-256",
 			},
 		},

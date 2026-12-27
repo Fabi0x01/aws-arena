@@ -84,11 +84,11 @@ type CDDeployment struct {
 }
 
 type CDAppSpec struct {
-	Version   any                   `yaml:"version" json:"version"`
-	OS        string                `yaml:"os" json:"os"`
-	Resources []map[string]any      `yaml:"Resources" json:"Resources"`
-	Hooks     any                   `yaml:"Hooks" json:"Hooks"`
-	HooksLC   map[string][]CDHook   `yaml:"hooks" json:"hooks"`
+	Version   any                 `yaml:"version" json:"version"`
+	OS        string              `yaml:"os" json:"os"`
+	Resources []map[string]any    `yaml:"Resources" json:"Resources"`
+	Hooks     any                 `yaml:"Hooks" json:"Hooks"`
+	HooksLC   map[string][]CDHook `yaml:"hooks" json:"hooks"`
 }
 
 type CDHook struct {

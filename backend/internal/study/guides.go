@@ -152,8 +152,8 @@ var curatedGuides = []TrackGuide{
 		},
 	},
 	{
-		Code:           "SOA-C02",
-		Title:          "SysOps Administrator – Associate",
+		Code:           "SOA-C03",
+		Title:          "CloudOps Engineer – Associate",
 		Level:          "Associate",
 		PassingScore:   720,
 		PassingPercent: 72,
@@ -235,7 +235,7 @@ var curatedGuides = []TrackGuide{
 		},
 	},
 	{
-		Code:           "DVA-C02",
+		Code:           "DVA-C03",
 		Title:          "Developer – Associate",
 		Level:          "Associate",
 		PassingScore:   720,
@@ -329,7 +329,7 @@ var curatedGuides = []TrackGuide{
 		},
 	},
 	{
-		Code:           "SAP-C02",
+		Code:           "SAP-C03",
 		Title:          "Solutions Architect – Professional",
 		Level:          "Professional",
 		PassingScore:   750,
@@ -412,7 +412,7 @@ var curatedGuides = []TrackGuide{
 		},
 	},
 	{
-		Code:           "SCS-C02",
+		Code:           "SCS-C03",
 		Title:          "Security – Specialty",
 		Level:          "Specialty",
 		PassingScore:   750,
@@ -422,9 +422,9 @@ var curatedGuides = []TrackGuide{
 		Chapters: []GuideChapter{
 			{
 				ID:            "scs-detection",
-				Title:         "Threat Detection, Audit Logging & Continuous Compliance",
-				WeightPercent: 34,
-				Summary:       "Combine CloudTrail API auditing, AWS Config compliance evaluation, and Amazon GuardDuty threat detection for continuous security visibility.",
+				Title:         "Detection, Threat Monitoring & Incident Response",
+				WeightPercent: 30,
+				Summary:       "Official SCS-C03 domains: Detection (16%) + Security Incident Response (14%). Combine CloudTrail API auditing, AWS Config compliance evaluation, and Amazon GuardDuty threat detection.",
 				KeyConcepts: []string{
 					"CloudTrail records control-plane API calls (who, what, when, source IP); always verify IsLogging is true on the trail.",
 					"AWS Config captures resource configuration history and evaluates compliance rules continuously (e.g., S3_BUCKET_PUBLIC_READ_PROHIBITED).",
@@ -448,9 +448,9 @@ var curatedGuides = []TrackGuide{
 			},
 			{
 				ID:            "scs-iam-kms",
-				Title:         "Identity Policies, KMS & Data Protection",
-				WeightPercent: 36,
-				Summary:       "Debug complex IAM policy evaluations, restrict VPC Endpoint policies, manage KMS key rotation and aliases, and enforce least-privilege access.",
+				Title:         "Identity & Access Management, Data Protection & Governance",
+				WeightPercent: 52,
+				Summary:       "Official SCS-C03 domains: IAM (20%) + Data Protection (18%) + Security Foundations & Governance (14%). Debug complex IAM policy evaluations, restrict VPC Endpoint policies, manage KMS key rotation and aliases, and enforce least-privilege access.",
 				KeyConcepts: []string{
 					"AWS IAM evaluates: Explicit Deny → SCP → Resource Policy → Identity Policy → Permissions Boundary → Session Policy → Default Deny.",
 					"KMS VPC Endpoint policies restrict which principals or keys can be called through a private endpoint.",
@@ -473,9 +473,9 @@ var curatedGuides = []TrackGuide{
 			},
 			{
 				ID:            "scs-edge",
-				Title:         "Edge Security & WAFv2 Protection",
-				WeightPercent: 30,
-				Summary:       "Protect public Application Load Balancers and CloudFront distributions using AWS WAFv2 Web ACLs, IP Sets, and rate/signature rules.",
+				Title:         "Infrastructure Security & Edge Protection",
+				WeightPercent: 18,
+				Summary:       "Official SCS-C03 domain: Infrastructure Security (18%). Protect public Application Load Balancers and CloudFront distributions using AWS WAFv2 Web ACLs, IP Sets, and rate/signature rules.",
 				KeyConcepts: []string{
 					"WAFv2 REGIONAL scope protects ALBs, API Gateways, and Cognito; CLOUDFRONT scope must be created in us-east-1.",
 					"A Web ACL does nothing until explicitly associated with a target resource ARN via AssociateWebACL.",
@@ -494,7 +494,7 @@ var curatedGuides = []TrackGuide{
 	},
 	{
 		Code:           "ANS-C01",
-		Title:          "Advanced Networking – Specialty",
+		Title:          "Advanced Networking – Specialty (Retiring Dec 2026 · Deep Networking Track)",
 		Level:          "Specialty",
 		PassingScore:   750,
 		PassingPercent: 75,
@@ -578,6 +578,21 @@ func decisionRowCLI() []string {
 	}
 }
 
+var trackAliases = map[string]string{
+	"SOA-C02": "SOA-C03",
+	"DVA-C02": "DVA-C03",
+	"SAP-C02": "SAP-C03",
+	"SCS-C02": "SCS-C03",
+}
+
+// NormalizeTrackCode maps retired certification codes to their current active equivalents.
+func NormalizeTrackCode(track string) string {
+	if mapped, ok := trackAliases[track]; ok {
+		return mapped
+	}
+	return track
+}
+
 // ListGuides returns all curated guides, optionally filtered by certification track code.
 func ListGuides(track string) []TrackGuide {
 	if track == "" || track == "All" {
@@ -585,8 +600,9 @@ func ListGuides(track string) []TrackGuide {
 		copy(out, curatedGuides)
 		return out
 	}
+	norm := NormalizeTrackCode(track)
 	for _, g := range curatedGuides {
-		if g.Code == track {
+		if g.Code == norm {
 			return []TrackGuide{g}
 		}
 	}
@@ -595,18 +611,20 @@ func ListGuides(track string) []TrackGuide {
 
 // PassingPercentForTrack returns the official AWS certification passing threshold.
 func PassingPercentForTrack(track string) float64 {
+	norm := NormalizeTrackCode(track)
 	for _, g := range curatedGuides {
-		if g.Code == track {
+		if g.Code == norm {
 			return g.PassingPercent
 		}
 	}
 	return 72.0
 }
 
-// ValidTrack reports whether track is a known AWS certification code.
+// ValidTrack reports whether track is a known AWS certification code (or legacy alias).
 func ValidTrack(track string) bool {
+	norm := NormalizeTrackCode(track)
 	for _, g := range curatedGuides {
-		if g.Code == track {
+		if g.Code == norm {
 			return true
 		}
 	}

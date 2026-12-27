@@ -173,7 +173,9 @@ services:
 		"proveout_report": map[string]any{"scenario_id": "forged-lab", "passed": true},
 	})
 	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/arena/studio/scenarios", bytes.NewReader(body)))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/arena/studio/scenarios", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(rr, req)
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("save expected 201, got %d: %s", rr.Code, rr.Body.String())
 	}

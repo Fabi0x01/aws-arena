@@ -11,7 +11,7 @@ Hands-on labs in AWS Arena are defined as validated YAML files (`ScenarioEnvelop
 | `domain` | `string` | Yes | — | Topic domain (e.g., `Storage`, `Networking`, `Security`) |
 | `difficulty` | `string` | Yes | — | Difficulty label (e.g., `easy`, `medium`, `hard`) |
 | `summary` | `string` | No | `""` | One-line card description shown in the Scenario Bank |
-| `cert_tracks` | `string[]` | No | `[]` | Certification tracks (e.g., `SAA-C03`, `SOA-C02`, `DVA-C02`, `SAP-C02`, `SCS-C02`, `ANS-C01`) |
+| `cert_tracks` | `string[]` | No | `[]` | Certification tracks (`SAA-C03`, `SOA-C03`, `DVA-C03`, `SAP-C03`, `SCS-C03`, `ANS-C01`; legacy `-C02` codes are aliased automatically) |
 | `services` | `string[]` | No | *(inferred)* | Auto-inferred from `setup_steps` and `solution_steps` when omitted |
 | `estimated_minutes` | `int` | No | `15` | Estimated completion time in minutes |
 | `tags` | `string[]` | No | `[]` | Free-form search/filter tags |
@@ -36,6 +36,7 @@ Invokes an AWS API operation through the Arena Gateway.
 - Required: `id`, `type: aws.call`, `service`, `action`
 - Optional: `account`, `params`, `save`
 - Every `service:action` pair must be registered in [`registry/capabilities.yaml`](../registry/capabilities.yaml).
+- For `lambda` `CreateFunction` steps, inline `CodeText` is accepted and zipped automatically (`index.py`, `index.mjs`, or `bootstrap`) before being sent to the Lambda RIE container.
 
 ### `ec2.exec`
 Executes a shell command inside the active session's unprivileged EC2 container (never on the host, with account and running-state verification).
@@ -60,11 +61,11 @@ Every check entry has `id`, `label`, `type`, and `params`. The 7 supported check
 | --- | --- |
 | `aws_resource_assert` | Asserts state/configuration of an AWS resource (e.g., S3 Block Public Access/versioning, Route 53 records, TGW routes, alarms, KMS rotation, CodeBuild/Pipeline, etc.). |
 | `iam_simulate_call` | Evaluates the 8-step IAM/SCP/RCP/boundary/resource-policy decision for a principal, action, and resource. |
-| `vpc_probe` | Probes real network reachability through `vpc-router` (`nftables` SGs, NACLs, route tables, VPCEs). |
-| `ec2_exec_assert` | Runs a read/assertion command inside an EC2 container and checks its output/exit code. |
+| `vpc_probe` | Validates control-plane network reachability for an EC2 instance (attached IGW, effective subnet route table `0.0.0.0/0 → igw-*`, inbound SG rule, and stateless NACL inbound/ephemeral rules). |
+| `ec2_exec_assert` | Reserved check type in the scenario schema (not currently wired in the default host runner). |
 | `lambda_invoke_assert` | Invokes a Lambda function via the RIE warm pool and asserts the response/status. |
 | `kms_crypto_assert` | Verifies real KMS encrypt/decrypt behavior under active key policies and grants. |
-| `dns_resolve_assert` | Resolves DNS names through the VPC `dnsmasq` resolver (Private Hosted Zones & VPCE Private DNS). |
+| `dns_resolve_assert` | Validates Private DNS records and VPCE Private DNS mappings in the session Route 53 and EC2 stores. |
 
 ## Minimal Complete Example
 

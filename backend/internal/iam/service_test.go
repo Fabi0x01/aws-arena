@@ -2,6 +2,7 @@ package iam
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
@@ -25,12 +26,12 @@ func TestIAMSimulatePrincipalPolicy(t *testing.T) {
 	eval.Invalidate(sid)
 
 	form := url.Values{
-		"Action":                 {"SimulatePrincipalPolicy"},
-		"PolicySourceArn":        {roleARN},
-		"ActionNames.member.1":   {"s3:GetObject"},
-		"ActionNames.member.2":   {"s3:DeleteObject"},
-		"ActionNames.member.3":   {"ec2:RunInstances"},
-		"ResourceArns.member.1":  {"arn:aws:s3:::b/k"},
+		"Action":                {"SimulatePrincipalPolicy"},
+		"PolicySourceArn":       {roleARN},
+		"ActionNames.member.1":  {"s3:GetObject"},
+		"ActionNames.member.2":  {"s3:DeleteObject"},
+		"ActionNames.member.3":  {"ec2:RunInstances"},
+		"ResourceArns.member.1": {"arn:aws:s3:::b/k"},
 	}
 	req := httptest.NewRequest("POST", "/", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -209,5 +210,41 @@ func TestIAMTerraformCompatReadOperations(t *testing.T) {
 		if rec.Code != 404 {
 			t.Fatalf("%s expected 404, got %d: %s", form.Get("Action"), rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestIAMStrictPolicyValidation(t *testing.T) {
+	store, eval := newTestIAM(t)
+	svc := NewService(store, eval)
+	sid := "s-pol-val"
+	acct := "111111111111"
+
+	call := func(form url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("X-Arena-Session", sid)
+		rec := httptest.NewRecorder()
+		svc.ServeQuery(rec, req, acct, "arn:aws:iam::"+acct+":root")
+		return rec
+	}
+
+	cases := []struct {
+		name string
+		doc  string
+	}{
+		{"lowercase allow", `{"Version":"2012-10-17","Statement":[{"Effect":"allow","Action":"s3:GetObject","Resource":"*"}]}`},
+		{"empty statements", `{"Version":"2012-10-17","Statement":[]}`},
+		{"missing action", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Resource":"*"}]}`},
+	}
+	for _, tc := range cases {
+		rec := call(url.Values{"Action": {"CreatePolicy"}, "PolicyName": {"bad-" + strings.ReplaceAll(tc.name, " ", "-")}, "PolicyDocument": {tc.doc}})
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "MalformedPolicyDocument") {
+			t.Fatalf("%s: expected 400 MalformedPolicyDocument, got %d %s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+	// Valid case-sensitive policy passes
+	okRec := call(url.Values{"Action": {"CreatePolicy"}, "PolicyName": {"good"}, "PolicyDocument": {`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}`}})
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected valid policy 200, got %d %s", okRec.Code, okRec.Body.String())
 	}
 }

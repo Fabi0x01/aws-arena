@@ -2,7 +2,7 @@ id: m16-dva-stepfunctions-xray-logs
 title: Instrument Payment Saga Workflow with X-Ray Group and Log Retention
 domain: Serverless
 difficulty: medium
-cert_tracks: [DVA-C02, SOA-C02]
+cert_tracks: [DVA-C03, SOA-C03]
 estimated_minutes: 15
 summary: Deploy payment-saga-sm Step Functions state machine, create X-Ray fault group payment-faults, and enforce 30-day log retention.
 regions: [us-east-1]

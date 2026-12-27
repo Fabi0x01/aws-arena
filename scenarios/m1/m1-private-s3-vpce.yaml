@@ -2,7 +2,7 @@ id: m1-private-s3-vpce
 title: Isolated Private Subnet Missing S3 Gateway Endpoint
 domain: Networking
 difficulty: medium
-cert_tracks: [SAA-C03, ANS-C01, SCS-C02]
+cert_tracks: [SAA-C03, ANS-C01, SCS-C03]
 estimated_minutes: 15
 summary: Enable an isolated private EC2 instance to access S3 securely without adding a NAT Gateway or Internet Gateway.
 regions:

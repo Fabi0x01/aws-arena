@@ -18,16 +18,16 @@ type PrefixListEntry struct {
 }
 
 type ManagedPrefixList struct {
-	ID             string            `json:"id"`
-	Arn            string            `json:"arn"`
-	Name           string            `json:"name"`
-	AddressFamily  string            `json:"address_family"` // IPv4 | IPv6
-	MaxEntries     int               `json:"max_entries"`
-	Version        int               `json:"version"`
-	State          string            `json:"state"`
-	OwnerID        string            `json:"owner_id"`
-	Region         string            `json:"region"`
-	Entries        []PrefixListEntry `json:"entries,omitempty"`
+	ID            string            `json:"id"`
+	Arn           string            `json:"arn"`
+	Name          string            `json:"name"`
+	AddressFamily string            `json:"address_family"` // IPv4 | IPv6
+	MaxEntries    int               `json:"max_entries"`
+	Version       int               `json:"version"`
+	State         string            `json:"state"`
+	OwnerID       string            `json:"owner_id"`
+	Region        string            `json:"region"`
+	Entries       []PrefixListEntry `json:"entries,omitempty"`
 }
 
 func (s *Service) handlePrefixLists(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {

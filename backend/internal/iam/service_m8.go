@@ -131,6 +131,10 @@ func (s *Service) serveM8Query(w http.ResponseWriter, r *http.Request, sid, acco
 			writeIAMError(w, http.StatusBadRequest, "MalformedPolicyDocument", err.Error())
 			return true
 		}
+		if err := ValidatePolicyDoc(doc); err != nil {
+			writeIAMError(w, http.StatusBadRequest, "MalformedPolicyDocument", err.Error())
+			return true
+		}
 		gARN := fmt.Sprintf("arn:aws:iam::%s:group/%s", accountID, f.Get("GroupName"))
 		if err := s.store.PutInlinePolicy(ctx, sid, gARN, f.Get("PolicyName"), doc); err != nil {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
@@ -303,6 +307,10 @@ func (s *Service) serveM8Query(w http.ResponseWriter, r *http.Request, sid, acco
 		}
 		var doc PolicyDoc
 		if err := json.Unmarshal([]byte(f.Get("PolicyDocument")), &doc); err != nil {
+			writeIAMError(w, http.StatusBadRequest, "MalformedPolicyDocument", err.Error())
+			return true
+		}
+		if err := ValidatePolicyDoc(doc); err != nil {
 			writeIAMError(w, http.StatusBadRequest, "MalformedPolicyDocument", err.Error())
 			return true
 		}

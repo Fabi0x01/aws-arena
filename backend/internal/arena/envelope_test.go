@@ -98,7 +98,7 @@ func TestAllCuratedScenariosValid(t *testing.T) {
 			trackCounts[tr]++
 		}
 	}
-	for _, tr := range []string{"SAA-C03", "SOA-C02", "DVA-C02", "SAP-C02", "SCS-C02", "ANS-C01"} {
+	for _, tr := range []string{"SAA-C03", "SOA-C03", "DVA-C03", "SAP-C03", "SCS-C03", "ANS-C01"} {
 		if trackCounts[tr] < 20 {
 			t.Fatalf("expected at least 20 scenarios for track %s, got %d", tr, trackCounts[tr])
 		}

@@ -2,7 +2,7 @@ id: m15-saa-asg-scale-and-tg-attach
 title: Auto Scaling Group Missing Target Group Attachment and Capacity
 domain: Compute
 difficulty: medium
-cert_tracks: [SAA-C03, SOA-C02]
+cert_tracks: [SAA-C03, SOA-C03]
 estimated_minutes: 15
 summary: Attach the ALB target group to web-asg and scale desired capacity from 0 to 1.
 regions: [us-east-1]

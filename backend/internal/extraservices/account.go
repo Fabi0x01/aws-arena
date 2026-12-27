@@ -58,14 +58,14 @@ func (s *Service) handleAccount(w http.ResponseWriter, r *http.Request, p *gatew
 		var info map[string]any
 		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindAccountContact, "primary", &info); !ok {
 			info = map[string]any{
-				"FullName":       "AWS Arena Account Owner",
-				"AddressLine1":   "410 Terry Ave N",
-				"City":           "Seattle",
-				"StateOrRegion":  "WA",
-				"PostalCode":     "98109",
-				"CountryCode":    "US",
-				"PhoneNumber":    "+12065550100",
-				"CompanyName":    "AWS Arena Local",
+				"FullName":      "AWS Arena Account Owner",
+				"AddressLine1":  "410 Terry Ave N",
+				"City":          "Seattle",
+				"StateOrRegion": "WA",
+				"PostalCode":    "98109",
+				"CountryCode":   "US",
+				"PhoneNumber":   "+12065550100",
+				"CompanyName":   "AWS Arena Local",
 			}
 		}
 		writeAcctJSON(w, http.StatusOK, map[string]any{"ContactInformation": info})

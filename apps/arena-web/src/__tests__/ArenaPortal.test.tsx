@@ -20,7 +20,7 @@ describe("ArenaPortal", () => {
             scenarios: [
               { id: "m1-broken-nacl-sg-web", title: "Broken Public Web Server", domain: "Networking", difficulty: "easy", cert_tracks: ["SAA-C03", "ANS-C01"], estimated_minutes: 15, summary: "Fix NACL and SG", hints: ["Check ephemeral ports 1024-65535"] },
               { id: "m1-private-s3-vpce", title: "Isolated Private Subnet S3", domain: "Networking", difficulty: "medium", cert_tracks: ["SAA-C03"], estimated_minutes: 15, summary: "Add S3 VPCE", hints: [] },
-              { id: "m1-iam-explicit-deny", title: "IAM Explicit Deny", domain: "Security", difficulty: "medium", cert_tracks: ["SCS-C02"], estimated_minutes: 10, summary: "Fix deny", hints: [] },
+              { id: "m1-iam-explicit-deny", title: "IAM Explicit Deny", domain: "Security", difficulty: "medium", cert_tracks: ["SCS-C03"], estimated_minutes: 10, summary: "Fix deny", hints: [] },
             ],
           }),
         };

@@ -2,7 +2,7 @@ id: m5-saa-s3-kms-decrypt-policy
 title: S3 Bucket Policy Explicit Deny Blocks Object Reads
 domain: Security
 difficulty: medium
-cert_tracks: [SAA-C03, SCS-C02]
+cert_tracks: [SAA-C03, SCS-C03]
 estimated_minutes: 15
 summary: Remove an explicit Deny from an S3 bucket policy and allow FinanceReportRole to read objects.
 regions: [us-east-1]

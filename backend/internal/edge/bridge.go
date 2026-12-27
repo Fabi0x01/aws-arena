@@ -48,25 +48,25 @@ type ALBProxyFunc func(ctx context.Context, routerName, targetIP string, port in
 // to Go Lambda functions and *.cf.ingress.localhost requests to S3/ALB origins with an
 // in-memory edge cache.
 type Bridge struct {
-	lambdaSvc         *lambda.Service
-	elbv2Svc          *elbv2.Service
-	gw                *gateway.Gateway
-	stsSvc            *sts.Service
-	eval              *iam.Evaluator
-	scpLookup         func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
-	albProxy          ALBProxyFunc
-	albReqProxy       ALBRequestProxyFunc
-	apigwFetcher      APIGWFetcher
-	lambdaPolicyCheck LambdaPolicyChecker
-	wafEval           WAFEvaluator
-	cfFetcher         CFFetcher
-	s3PolicyEval      S3PolicyEvaluator
-	s3FetchOverride   func(ctx context.Context, sess *arena.Session, bucket, path string) (int, http.Header, []byte, error)
+	lambdaSvc           *lambda.Service
+	elbv2Svc            *elbv2.Service
+	gw                  *gateway.Gateway
+	stsSvc              *sts.Service
+	eval                *iam.Evaluator
+	scpLookup           func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
+	albProxy            ALBProxyFunc
+	albReqProxy         ALBRequestProxyFunc
+	apigwFetcher        APIGWFetcher
+	lambdaPolicyCheck   LambdaPolicyChecker
+	wafEval             WAFEvaluator
+	cfFetcher           CFFetcher
+	s3PolicyEval        S3PolicyEvaluator
+	s3FetchOverride     func(ctx context.Context, sess *arena.Session, bucket, path string) (int, http.Header, []byte, error)
 	albOriginOverride   func(ctx context.Context, sess *arena.Session, target string, r *http.Request, body []byte, reqURI string) (int, http.Header, []byte, error)
 	getCaller           func(sessionID string) *sts.CallerIdentity
 	assumeAccountCaller func(ctx context.Context, sessionID, accountID string) (*sts.CallerIdentity, error)
 	sm                  *arena.SessionManager
-	ttl               time.Duration
+	ttl                 time.Duration
 
 	mu          sync.RWMutex
 	apigwRoutes map[string]APIGWRoute   // key: sessionID|apiID (legacy fallback)
@@ -75,11 +75,11 @@ type Bridge struct {
 	cfDistCache map[string]cachedCFDist // key: sessionID|distID
 	cache       map[string]cacheEntry   // key: sessionID|distID|path
 
-	wsMu          sync.Mutex
-	wsConns       map[string]*wsConn
-	rateMu        sync.Mutex
-	apigwRates    map[string]*tokenBucket
-	authInvokeFn  APIGWAuthorizerInvoker
+	wsMu         sync.Mutex
+	wsConns      map[string]*wsConn
+	rateMu       sync.Mutex
+	apigwRates   map[string]*tokenBucket
+	authInvokeFn APIGWAuthorizerInvoker
 }
 
 func NewBridge(lambdaSvc *lambda.Service, elbv2Svc *elbv2.Service, gw *gateway.Gateway, getCaller func(string) *sts.CallerIdentity, sm *arena.SessionManager) *Bridge {
@@ -571,8 +571,8 @@ func (b *Bridge) ServeLambdaURL(w http.ResponseWriter, r *http.Request) {
 		"body":                  string(rawBody),
 		"isBase64Encoded":       false,
 		"requestContext": map[string]any{
-			"accountId": cfg.AccountID,
-			"apiId":     cfg.URLID,
+			"accountId":  cfg.AccountID,
+			"apiId":      cfg.URLID,
 			"domainName": host,
 			"http": map[string]any{
 				"method": r.Method,

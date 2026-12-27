@@ -2,7 +2,7 @@ id: m15-dva-codebuild-project-iam
 title: Configure AWS CodeBuild Project with Service Role
 domain: Operations
 difficulty: medium
-cert_tracks: [DVA-C02, SAP-C02]
+cert_tracks: [DVA-C03, SAP-C03]
 estimated_minutes: 15
 summary: Create the orders-ci CodeBuild project wired to CodeCommit source and ArenaCodeBuildRole.
 regions: [us-east-1]

@@ -110,7 +110,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "GetPolicyStore":
-		var req struct{ PolicyStoreID string `json:"policyStoreId"` }
+		var req struct {
+			PolicyStoreID string `json:"policyStoreId"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var ps PolicyStore
 		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindStore, req.PolicyStoreID, &ps); !ok {
@@ -144,7 +146,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DeletePolicyStore":
-		var req struct{ PolicyStoreID string `json:"policyStoreId"` }
+		var req struct {
+			PolicyStoreID string `json:"policyStoreId"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		_ = s.store.Delete(ctx, sid, acct, reg, kindStore, req.PolicyStoreID)
 		writeJSON(w, http.StatusOK, map[string]any{})
@@ -172,7 +176,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "GetSchema":
-		var req struct{ PolicyStoreID string `json:"policyStoreId"` }
+		var req struct {
+			PolicyStoreID string `json:"policyStoreId"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var rec map[string]any
 		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindSchema, req.PolicyStoreID, &rec); !ok {
@@ -206,7 +212,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "ListPolicies":
-		var req struct{ PolicyStoreID string `json:"policyStoreId"` }
+		var req struct {
+			PolicyStoreID string `json:"policyStoreId"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		all, _ := extraservices.ListTyped[StoredPolicy](ctx, s.store, sid, acct, reg, kindPolicy)
 		out := make([]StoredPolicy, 0)
@@ -281,7 +289,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "ListPolicyTemplates":
-		var req struct{ PolicyStoreID string `json:"policyStoreId"` }
+		var req struct {
+			PolicyStoreID string `json:"policyStoreId"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		all, _ := extraservices.ListTyped[PolicyTemplate](ctx, s.store, sid, acct, reg, kindTemplate)
 		out := make([]PolicyTemplate, 0)

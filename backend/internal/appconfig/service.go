@@ -63,14 +63,14 @@ type HostedVersion struct {
 }
 
 type DeploymentStrategy struct {
-	ID                           string  `json:"Id"`
-	Name                         string  `json:"Name"`
-	Description                  string  `json:"Description,omitempty"`
-	DeploymentDurationInMinutes  int     `json:"DeploymentDurationInMinutes"`
-	GrowthFactor                 float64 `json:"GrowthFactor"`
-	GrowthType                   string  `json:"GrowthType"`
-	FinalBakeTimeInMinutes       int     `json:"FinalBakeTimeInMinutes"`
-	ReplicateTo                  string  `json:"ReplicateTo"`
+	ID                          string  `json:"Id"`
+	Name                        string  `json:"Name"`
+	Description                 string  `json:"Description,omitempty"`
+	DeploymentDurationInMinutes int     `json:"DeploymentDurationInMinutes"`
+	GrowthFactor                float64 `json:"GrowthFactor"`
+	GrowthType                  string  `json:"GrowthType"`
+	FinalBakeTimeInMinutes      int     `json:"FinalBakeTimeInMinutes"`
+	ReplicateTo                 string  `json:"ReplicateTo"`
 }
 
 type Deployment struct {

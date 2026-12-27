@@ -2,7 +2,7 @@ id: m5-scs-kms-vpce-policy-restrict
 title: KMS VPC Endpoint Policy Blocks Encrypt/Decrypt
 domain: Security
 difficulty: hard
-cert_tracks: [SCS-C02, ANS-C01]
+cert_tracks: [SCS-C03, ANS-C01]
 estimated_minutes: 20
 summary: Fix an overly restrictive Interface VPC Endpoint policy that blocks private KMS encrypt/decrypt calls.
 regions: [us-east-1]

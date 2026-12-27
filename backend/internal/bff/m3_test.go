@@ -183,14 +183,14 @@ func TestBFFM3EndpointsAccountIsolationAndSSMReadiness(t *testing.T) {
 }
 
 type captureLambdaHandler struct {
-	lastZipB64  string
-	lastPath    string
-	lastMethod  string
-	lastBody    []byte
-	logResult   string
-	fnError     string
-	invokeBody  string
-	invokeCode  int
+	lastZipB64 string
+	lastPath   string
+	lastMethod string
+	lastBody   []byte
+	logResult  string
+	fnError    string
+	invokeBody string
+	invokeCode int
 }
 
 func (c *captureLambdaHandler) HandleAWS(w http.ResponseWriter, r *http.Request, _ *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
@@ -412,8 +412,8 @@ func TestLambdaCodeLegacySingleFileCompat(t *testing.T) {
 
 func TestLambdaInvokeReturnsDecodedLogResult(t *testing.T) {
 	capH := &captureLambdaHandler{
-		logResult: base64.StdEncoding.EncodeToString([]byte("START RequestId")),
-		fnError:   "Unhandled",
+		logResult:  base64.StdEncoding.EncodeToString([]byte("START RequestId")),
+		fnError:    "Unhandled",
 		invokeBody: `{"errorMessage":"boom"}`,
 	}
 	h, sid := newLambdaTestBFF(t, capH)

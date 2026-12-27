@@ -100,7 +100,7 @@ func TestElastiCacheClusterRepGroupAndFailover(t *testing.T) {
 	call("CreateCacheParameterGroup", url.Values{"CacheParameterGroupName": {"pg-custom"}, "CacheParameterGroupFamily": {"valkey7"}, "Description": {"custom"}})
 	call("CreateCacheCluster", url.Values{"CacheClusterId": {"vk-pg"}, "Engine": {"valkey"}, "CacheParameterGroupName": {"pg-custom"}, "CacheSubnetGroupName": {"ec-subs"}})
 	mpCode, _ := call("ModifyCacheParameterGroup", url.Values{
-		"CacheParameterGroupName":                   {"pg-custom"},
+		"CacheParameterGroupName":                     {"pg-custom"},
 		"ParameterNameValues.member.1.ParameterName":  {"maxmemory-policy"},
 		"ParameterNameValues.member.1.ParameterValue": {"allkeys-lru"},
 	})

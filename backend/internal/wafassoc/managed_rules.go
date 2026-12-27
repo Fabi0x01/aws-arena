@@ -27,10 +27,10 @@ type SampledHTTPRequest struct {
 		URI      string `json:"URI"`
 		Method   string `json:"Method"`
 	} `json:"Request"`
-	Weight               int     `json:"Weight"`
-	Timestamp            float64 `json:"Timestamp"`
-	Action               string  `json:"Action"`
-	RuleNameWithinRuleGroup string `json:"RuleNameWithinRuleGroup,omitempty"`
+	Weight                  int     `json:"Weight"`
+	Timestamp               float64 `json:"Timestamp"`
+	Action                  string  `json:"Action"`
+	RuleNameWithinRuleGroup string  `json:"RuleNameWithinRuleGroup,omitempty"`
 }
 
 func (s *Service) recordSample(sid, webACLARN, ruleName, action, clientIP string, r *http.Request) {

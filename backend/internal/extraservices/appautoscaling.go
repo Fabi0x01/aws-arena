@@ -133,16 +133,16 @@ func (s *Service) handleAppAutoScaling(w http.ResponseWriter, r *http.Request, p
 		}
 		arn := fmt.Sprintf("arn:aws:autoscaling:%s:%s:scalingPolicy:%s:resource/%s/%s:policyName/%s", reg, acct, randHex(6), ns, resID, name)
 		rec := map[string]any{
-			"PolicyARN":                                arn,
-			"PolicyName":                               name,
-			"ServiceNamespace":                         ns,
-			"ResourceId":                               resID,
-			"ScalableDimension":                        dim,
-			"PolicyType":                               policyType,
-			"StepScalingPolicyConfiguration":           req["StepScalingPolicyConfiguration"],
+			"PolicyARN":                      arn,
+			"PolicyName":                     name,
+			"ServiceNamespace":               ns,
+			"ResourceId":                     resID,
+			"ScalableDimension":              dim,
+			"PolicyType":                     policyType,
+			"StepScalingPolicyConfiguration": req["StepScalingPolicyConfiguration"],
 			"TargetTrackingScalingPolicyConfiguration": req["TargetTrackingScalingPolicyConfiguration"],
-			"Alarms":                                   []any{},
-			"CreationTime":                             now,
+			"Alarms":       []any{},
+			"CreationTime": now,
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, kindAASPolicy, aasKey(ns, resID, dim)+"|"+name, rec)
 		recordActivity(ns, resID, dim, "Updated scaling policy "+name, "PutScalingPolicy API call")

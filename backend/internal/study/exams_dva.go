@@ -1,9 +1,9 @@
 package study
 
 var extraDVAQuestions = []ExamQuestion{
-	// --- DVA-C02 Variant 2: Production Architecture & Operations (12) ---
+	// --- DVA-C03 Variant 2: Production Architecture & Operations (12) ---
 	{
-		ID: "eq-dva-13", Track: "DVA-C02", Variant: 2, Domain: "Development",
+		ID: "eq-dva-13", Track: "DVA-C03", Variant: 2, Domain: "Development",
 		Stem: "A Node.js AWS Lambda function opens a new PostgreSQL connection pool inside the handler function on every invocation, exhausting database connections quickly. Where should reusable SDK clients and DB pools be initialized?",
 		Options: []string{
 			"Outside the handler in global/module scope so warm execution environments reuse them across invocations.",
@@ -15,7 +15,7 @@ var extraDVAQuestions = []ExamQuestion{
 		Explanation:  "Global-scope objects survive across warm Lambda invocations, cutting latency and avoiding repeated TLS/TCP connection setup.",
 	},
 	{
-		ID: "eq-dva-14", Track: "DVA-C02", Variant: 2, Domain: "Serverless",
+		ID: "eq-dva-14", Track: "DVA-C03", Variant: 2, Domain: "Serverless",
 		Stem: "A Lambda function exposes an unauthenticated HTTP endpoint through an API Gateway REST API, yet API Gateway returns 500 with 'Execution failed due to configuration error: Invalid permissions on Lambda function'. What is missing?",
 		Options: []string{
 			"A Lambda resource-based policy (lambda:AddPermission) allowing principal apigateway.amazonaws.com to call lambda:InvokeFunction.",
@@ -23,12 +23,12 @@ var extraDVAQuestions = []ExamQuestion{
 			"A Transit Gateway blackhole route.",
 			"An EBS gp3 snapshot.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "API Gateway requires explicit invoke permission via Lambda's resource-based policy unless invoked through an IAM execution credentials role.",
+		CorrectIndex:      0,
+		Explanation:       "API Gateway requires explicit invoke permission via Lambda's resource-based policy unless invoked through an IAM execution credentials role.",
 		RelatedScenarioID: "m5-dva-apigw-lambda-permission",
 	},
 	{
-		ID: "eq-dva-15", Track: "DVA-C02", Variant: 2, Domain: "Database",
+		ID: "eq-dva-15", Track: "DVA-C03", Variant: 2, Domain: "Database",
 		Stem: "A DynamoDB table stores IoT sensor readings keyed by (device_id [PK], timestamp [SK]). A dashboard now needs to query all readings across devices sorted by error_severity without performing an expensive full-table Scan. What should you add?",
 		Options: []string{
 			"A Global Secondary Index (GSI) with error_severity as partition key (and timestamp as sort key).",
@@ -40,7 +40,7 @@ var extraDVAQuestions = []ExamQuestion{
 		Explanation:  "GSIs can be added after table creation and define an alternate partition/sort key schema for efficient Query access patterns. LSIs must be created at table creation time.",
 	},
 	{
-		ID: "eq-dva-16", Track: "DVA-C02", Variant: 2, Domain: "Security",
+		ID: "eq-dva-16", Track: "DVA-C03", Variant: 2, Domain: "Security",
 		Stem: "A single-page React app authenticates users with Amazon Cognito User Pools and receives an ID Token and Access Token. The SPA now needs temporary AWS credentials to upload directly to a user-specific S3 prefix. Which Cognito component exchanges JWTs for IAM credentials?",
 		Options: []string{
 			"Cognito Identity Pools (Federated Identities) exchanging the User Pool JWT via STS.",
@@ -48,12 +48,12 @@ var extraDVAQuestions = []ExamQuestion{
 			"Amazon Route 53 Resolver.",
 			"AWS CodeCommit SSH keys.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "User Pools handle authentication (OIDC/JWT); Identity Pools exchange those tokens for scoped temporary IAM credentials via STS.",
+		CorrectIndex:      0,
+		Explanation:       "User Pools handle authentication (OIDC/JWT); Identity Pools exchange those tokens for scoped temporary IAM credentials via STS.",
 		RelatedScenarioID: "m5-dva-cognito-app-client",
 	},
 	{
-		ID: "eq-dva-17", Track: "DVA-C02", Variant: 2, Domain: "Serverless",
+		ID: "eq-dva-17", Track: "DVA-C03", Variant: 2, Domain: "Serverless",
 		Stem: "A team needs to release a new Lambda code version safely by shifting 10% of production traffic to version 2 while keeping 90% on version 1, then rolling back instantaneously if X-Ray faults increase. Which feature supports this?",
 		Options: []string{
 			"A Lambda alias with routing-config AdditionalVersionWeights pointing 10% to version 2 and 90% to version 1.",
@@ -61,12 +61,12 @@ var extraDVAQuestions = []ExamQuestion{
 			"Duplicating the entire AWS account for version 2.",
 			"Disabling CloudWatch Logs during rollout.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Weighted Lambda aliases natively split traffic across two immutable published versions for canary releases and instant rollback.",
+		CorrectIndex:      0,
+		Explanation:       "Weighted Lambda aliases natively split traffic across two immutable published versions for canary releases and instant rollback.",
 		RelatedScenarioID: "m15-dva-lambda-alias-concurrency",
 	},
 	{
-		ID: "eq-dva-18", Track: "DVA-C02", Variant: 2, Domain: "Deployment",
+		ID: "eq-dva-18", Track: "DVA-C03", Variant: 2, Domain: "Deployment",
 		Stem: "A developer builds a microservices CI pipeline in AWS CodeBuild using buildspec.yml. Unit tests succeed, but pushing the built Docker image to Amazon ECR fails with AccessDenied. What must be updated?",
 		Options: []string{
 			"Grant the CodeBuild project's IAM service role ECR permissions (ecr:GetAuthorizationToken, BatchCheckLayerAvailability, PutImage, UploadLayerPart, etc.).",
@@ -74,12 +74,12 @@ var extraDVAQuestions = []ExamQuestion{
 			"Assign a public IPv4 address to the ECR repository.",
 			"Turn off Docker layer caching in buildspec.yml.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "CodeBuild executes API calls using its IAM service role; pushing to ECR requires token and layer upload permissions.",
+		CorrectIndex:      0,
+		Explanation:       "CodeBuild executes API calls using its IAM service role; pushing to ECR requires token and layer upload permissions.",
 		RelatedScenarioID: "m15-dva-codebuild-project-iam",
 	},
 	{
-		ID: "eq-dva-19", Track: "DVA-C02", Variant: 2, Domain: "Integration",
+		ID: "eq-dva-19", Track: "DVA-C03", Variant: 2, Domain: "Integration",
 		Stem: "A Step Functions workflow calls a flaky third-party shipping HTTP API. Transient 503 errors occasionally fail the entire execution. How do you retry transient failures with exponential backoff without cluttering Lambda code?",
 		Options: []string{
 			"Add a Retry block with ErrorEquals, IntervalSeconds, MaxAttempts, and BackoffRate plus a Catch fallback state inside the ASL Task definition.",
@@ -87,12 +87,12 @@ var extraDVAQuestions = []ExamQuestion{
 			"Disable IAM execution role permissions.",
 			"Lower Lambda memory to 128 MB.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Step Functions ASL Retry/Catch blocks handle transient errors declaratively with exponential backoff and clean compensating branches.",
+		CorrectIndex:      0,
+		Explanation:       "Step Functions ASL Retry/Catch blocks handle transient errors declaratively with exponential backoff and clean compensating branches.",
 		RelatedScenarioID: "m15-dva-stepfunctions-workflow",
 	},
 	{
-		ID: "eq-dva-20", Track: "DVA-C02", Variant: 2, Domain: "Database",
+		ID: "eq-dva-20", Track: "DVA-C03", Variant: 2, Domain: "Database",
 		Stem: "Two concurrent checkout workers read an item's inventory_count=1 from DynamoDB, decrement it, and write 0—resulting in overselling. Which DynamoDB feature prevents this lost-update race condition atomically?",
 		Options: []string{
 			"Conditional writes using ConditionExpression (e.g., inventory_count > :zero) on UpdateItem/PutItem.",
@@ -104,20 +104,20 @@ var extraDVAQuestions = []ExamQuestion{
 		Explanation:  "Optimistic locking and ConditionExpression evaluate atomically on the server, rejecting the second conflicting write with ConditionalCheckFailedException.",
 	},
 	{
-		ID: "eq-dva-21", Track: "DVA-C02", Variant: 2, Domain: "Serverless",
+		ID: "eq-dva-21", Track: "DVA-C03", Variant: 2, Domain: "Serverless",
 		Stem: "An application invokes an internal Lambda microservice synchronously via HTTPS without deploying API Gateway, and requires SigV4 IAM caller verification. Which Lambda configuration satisfies this?",
 		Options: []string{
 			"Enable a Lambda Function URL with AuthType set to AWS_IAM.",
-			"Expose an unauthenticated public S3 bucket.",
+			"Configure an Amazon API Gateway HTTP endpoint without authentication.",
 			"Attach an EC2 Elastic IP directly to the Lambda ZIP file.",
 			"Set AuthType to NONE and rely on a secret URL slug.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Lambda Function URLs provide dedicated HTTPS endpoints directly on the function, and AWS_IAM enforces SigV4 authorization.",
+		CorrectIndex:      0,
+		Explanation:       "Lambda Function URLs provide dedicated HTTPS endpoints directly on the function, and AWS_IAM enforces SigV4 authorization.",
 		RelatedScenarioID: "m15-dva-lambda-function-url",
 	},
 	{
-		ID: "eq-dva-22", Track: "DVA-C02", Variant: 2, Domain: "Streaming",
+		ID: "eq-dva-22", Track: "DVA-C03", Variant: 2, Domain: "Streaming",
 		Stem: "A Kinesis Data Stream producer application gets ProvisionedThroughputExceededException when writing bursts of clickstream events. All records share partition key 'global'. What is the root cause and fix?",
 		Options: []string{
 			"A single constant partition key routes 100% of writes to one shard (1 MB/s or 1,000 rec/s limit); use a high-cardinality partition key such as user_id or session_id.",
@@ -125,12 +125,12 @@ var extraDVAQuestions = []ExamQuestion{
 			"Switch partition keys to an empty string.",
 			"Disable IAM permissions on the producer role.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Hot shards occur when partition keys lack cardinality; distributing writes evenly across shards unlocks linear stream throughput.",
+		CorrectIndex:      0,
+		Explanation:       "Hot shards occur when partition keys lack cardinality; distributing writes evenly across shards unlocks linear stream throughput.",
 		RelatedScenarioID: "m5-dva-kinesis-stream-iam",
 	},
 	{
-		ID: "eq-dva-23", Track: "DVA-C02", Variant: 2, Domain: "Development",
+		ID: "eq-dva-23", Track: "DVA-C03", Variant: 2, Domain: "Development",
 		Stem: "A backend developer runs a multi-file Python Lambda deployment using shared internal libraries across 12 functions. Updating one shared helper currently forces re-uploading 12 bulky ZIP packages. What reduces duplication cleanly?",
 		Options: []string{
 			"Package the shared dependency inside an AWS Lambda Layer and attach the layer version ARN to the 12 functions.",
@@ -142,7 +142,7 @@ var extraDVAQuestions = []ExamQuestion{
 		Explanation:  "Lambda Layers separate common libraries/runtimes into versioned reusable archives mounted under /opt inside each function.",
 	},
 	{
-		ID: "eq-dva-24", Track: "DVA-C02", Variant: 2, Domain: "Integration",
+		ID: "eq-dva-24", Track: "DVA-C03", Variant: 2, Domain: "Integration",
 		Stem: "An EventBridge Scheduler job must trigger an SQS queue every hour with zero EC2 cron servers to maintain. Which EventBridge Scheduler configuration handles this?",
 		Options: []string{
 			"A schedule expression rate(1 hour) or cron(0 * * * ? *) with an IAM execution role authorized for sqs:SendMessage.",
@@ -150,14 +150,14 @@ var extraDVAQuestions = []ExamQuestion{
 			"A VPC Peering connection schedule.",
 			"An ACM certificate renewal webhook.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "EventBridge Scheduler supports recurring rate/cron expressions and invokes AWS targets directly using a scoped execution role.",
+		CorrectIndex:      0,
+		Explanation:       "EventBridge Scheduler supports recurring rate/cron expressions and invokes AWS targets directly using a scoped execution role.",
 		RelatedScenarioID: "m15-dva-eventbridge-scheduler-cron",
 	},
 
-	// --- DVA-C02 Variant 3: Security, Resilience & Edge Cases (12) ---
+	// --- DVA-C03 Variant 3: Security, Resilience & Edge Cases (12) ---
 	{
-		ID: "eq-dva-25", Track: "DVA-C02", Variant: 3, Domain: "Database",
+		ID: "eq-dva-25", Track: "DVA-C03", Variant: 3, Domain: "Database",
 		Stem: "An application needs to write to an Orders table and atomically decrement stock in an Inventory table inside DynamoDB—either both succeed or neither takes effect. Which API guarantees all-or-nothing ACID semantics across items?",
 		Options: []string{
 			"TransactWriteItems.",
@@ -169,7 +169,7 @@ var extraDVAQuestions = []ExamQuestion{
 		Explanation:  "BatchWriteItem is not transactional; TransactWriteItems executes up to 100 coordinated writes/checks atomically.",
 	},
 	{
-		ID: "eq-dva-26", Track: "DVA-C02", Variant: 3, Domain: "Serverless",
+		ID: "eq-dva-26", Track: "DVA-C03", Variant: 3, Domain: "Serverless",
 		Stem: "A Lambda function consumes batches of 10 messages from an SQS queue. Message #7 fails JSON parsing, yet the handler throws an exception so ALL 10 messages retry—causing messages 1–6 and 8–10 to be processed twice. What avoids reprocessing healthy messages?",
 		Options: []string{
 			"Enable ReportBatchItemFailures on the Event Source Mapping and return only the failed messageId(s) in batchItemFailures.",
@@ -177,12 +177,12 @@ var extraDVAQuestions = []ExamQuestion{
 			"Disable SQS visibility timeout.",
 			"Store failed messages inside Lambda environment variables.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Partial batch responses delete successful messages from SQS and retry only the specific failed item identifiers.",
+		CorrectIndex:      0,
+		Explanation:       "Partial batch responses delete successful messages from SQS and retry only the specific failed item identifiers.",
 		RelatedScenarioID: "m3-sqs-lambda-trigger-iam",
 	},
 	{
-		ID: "eq-dva-27", Track: "DVA-C02", Variant: 3, Domain: "Security",
+		ID: "eq-dva-27", Track: "DVA-C03", Variant: 3, Domain: "Security",
 		Stem: "A web application stores user API tokens and wants to ensure tokens encrypted via AWS KMS envelope encryption work cleanly for payloads larger than 4 KB (e.g., 5 MB documents). Which KMS API workflow handles large data?",
 		Options: []string{
 			"Call kms:GenerateDataKey to obtain a plaintext + encrypted data key, encrypt the 5 MB payload locally with AES-GCM, store the encrypted data key alongside ciphertext, and discard the plaintext key from memory.",
@@ -194,7 +194,7 @@ var extraDVAQuestions = []ExamQuestion{
 		Explanation:  "kms:Encrypt caps plaintext at 4 KB; envelope encryption uses GenerateDataKey to encrypt arbitrarily large objects efficiently client-side.",
 	},
 	{
-		ID: "eq-dva-28", Track: "DVA-C02", Variant: 3, Domain: "Development",
+		ID: "eq-dva-28", Track: "DVA-C03", Variant: 3, Domain: "Development",
 		Stem: "A frontend browser client needs to upload a 500 MB MP4 directly to a private S3 bucket without routing bytes through the backend API or exposing AWS credentials. Which mechanism should the backend issue?",
 		Options: []string{
 			"A short-lived S3 presigned PUT URL (or POST policy) signed by the backend IAM role.",
@@ -206,7 +206,7 @@ var extraDVAQuestions = []ExamQuestion{
 		Explanation:  "Presigned URLs delegate scoped time-limited upload/download rights directly to S3 without proxying large files or leaking credentials.",
 	},
 	{
-		ID: "eq-dva-29", Track: "DVA-C02", Variant: 3, Domain: "Deployment",
+		ID: "eq-dva-29", Track: "DVA-C03", Variant: 3, Domain: "Deployment",
 		Stem: "An engineering team uses AWS CodePipeline to coordinate CodeCommit -> CodeBuild -> deployment stages. When a developer pushes to the release branch, what IAM condition/permission check prevents unauthorized users from attaching an overly privileged role to a pipeline?",
 		Options: []string{
 			"Scoping iam:PassRole strictly to the approved pipeline service role ARN with iam:PassedToService=codepipeline.amazonaws.com.",
@@ -214,12 +214,12 @@ var extraDVAQuestions = []ExamQuestion{
 			"Removing assume-role trust policies from CodePipeline.",
 			"Storing pipeline artifacts in a public bucket.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Restricting iam:PassRole by resource ARN and iam:PassedToService blocks privilege escalation when configuring CodePipeline/CodeBuild/Lambda roles.",
+		CorrectIndex:      0,
+		Explanation:       "Restricting iam:PassRole by resource ARN and iam:PassedToService blocks privilege escalation when configuring CodePipeline/CodeBuild/Lambda roles.",
 		RelatedScenarioID: "m15-sap-codepipeline-delivery",
 	},
 	{
-		ID: "eq-dva-30", Track: "DVA-C02", Variant: 3, Domain: "Integration",
+		ID: "eq-dva-30", Track: "DVA-C03", Variant: 3, Domain: "Integration",
 		Stem: "An SQS FIFO queue guarantees exactly-once processing within a 5-minute window, yet duplicate checkout messages still arrive when the producer retries a timed-out HTTP request. Which field guarantees deduplication?",
 		Options: []string{
 			"MessageDeduplicationId (or enabling ContentBasedDeduplication) alongside MessageGroupId.",
@@ -231,7 +231,7 @@ var extraDVAQuestions = []ExamQuestion{
 		Explanation:  "SQS FIFO suppresses duplicate messages carrying the same MessageDeduplicationId inside the 5-minute deduplication window.",
 	},
 	{
-		ID: "eq-dva-31", Track: "DVA-C02", Variant: 3, Domain: "Serverless",
+		ID: "eq-dva-31", Track: "DVA-C03", Variant: 3, Domain: "Serverless",
 		Stem: "A Lambda function writes metrics and handles bursty async invocations. Suddenly downstream customers report 429 throttling across unrelated Lambda functions in the same region. What protects the rest of the account from one noisy function?",
 		Options: []string{
 			"Set ReservedConcurrentExecutions on the noisy function to cap its maximum concurrency while guaranteeing a slice for critical functions.",
@@ -239,12 +239,12 @@ var extraDVAQuestions = []ExamQuestion{
 			"Disable CloudWatch metrics on the noisy function.",
 			"Delete the VPC Endpoint for S3.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Reserved concurrency isolates concurrency pools so one runaway function cannot consume the entire regional unreserved account limit.",
+		CorrectIndex:      0,
+		Explanation:       "Reserved concurrency isolates concurrency pools so one runaway function cannot consume the entire regional unreserved account limit.",
 		RelatedScenarioID: "m16-dva-lambda-prod-alias-concurrency",
 	},
 	{
-		ID: "eq-dva-32", Track: "DVA-C02", Variant: 3, Domain: "Development",
+		ID: "eq-dva-32", Track: "DVA-C03", Variant: 3, Domain: "Development",
 		Stem: "A browser-based web app hosted at https://app.example.com calls an API Gateway endpoint at https://api.example.com. GET requests succeed in curl, yet browser POST requests fail with a CORS preflight error. What must be configured?",
 		Options: []string{
 			"Enable CORS on the API Gateway resource/route returning Access-Control-Allow-Origin, Access-Control-Allow-Methods, and Access-Control-Allow-Headers on OPTIONS preflight responses.",
@@ -256,7 +256,7 @@ var extraDVAQuestions = []ExamQuestion{
 		Explanation:  "Cross-origin browser requests require matching CORS headers returned on OPTIONS preflight and actual HTTP responses.",
 	},
 	{
-		ID: "eq-dva-33", Track: "DVA-C02", Variant: 3, Domain: "Database",
+		ID: "eq-dva-33", Track: "DVA-C03", Variant: 3, Domain: "Database",
 		Stem: "An order service reads an item from DynamoDB immediately after updating it in the same checkout flow, and occasionally sees stale pre-update data. Which parameter guarantees the latest committed write?",
 		Options: []string{
 			"ConsistentRead=true on GetItem/Query.",
@@ -268,7 +268,7 @@ var extraDVAQuestions = []ExamQuestion{
 		Explanation:  "Default DynamoDB reads are eventually consistent; ConsistentRead=true reads from the leader replica (GSIs support eventual consistency only).",
 	},
 	{
-		ID: "eq-dva-34", Track: "DVA-C02", Variant: 3, Domain: "Security",
+		ID: "eq-dva-34", Track: "DVA-C03", Variant: 3, Domain: "Security",
 		Stem: "A Lambda function needs to emit custom business metrics (OrdersCompleted) to CloudWatch from thousands of high-volume invocations per second without paying API request latency or PutMetricData throttling penalties. Which format works best?",
 		Options: []string{
 			"CloudWatch Embedded Metric Format (EMF) JSON printed directly to stdout (CloudWatch Logs).",
@@ -280,7 +280,7 @@ var extraDVAQuestions = []ExamQuestion{
 		Explanation:  "CloudWatch automatically extracts custom metrics asynchronously from structured EMF JSON log lines at zero API latency.",
 	},
 	{
-		ID: "eq-dva-35", Track: "DVA-C02", Variant: 3, Domain: "Deployment",
+		ID: "eq-dva-35", Track: "DVA-C03", Variant: 3, Domain: "Deployment",
 		Stem: "A Git-based developer workflow keeps application repositories inside AWS CodeCommit and requires releasing a frozen 'release/v1.0' branch from main before running CodeBuild. Which CodeCommit API creates that branch?",
 		Options: []string{
 			"CreateBranch specifying repositoryName, branchName, and commitId.",
@@ -288,12 +288,12 @@ var extraDVAQuestions = []ExamQuestion{
 			"CreateAccessKey.",
 			"StartLogging.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "CodeCommit CreateBranch creates a new Git branch pointing to a specific commit SHA in the repository.",
+		CorrectIndex:      0,
+		Explanation:       "CodeCommit CreateBranch creates a new Git branch pointing to a specific commit SHA in the repository.",
 		RelatedScenarioID: "m15-dva-codecommit-repo-branch",
 	},
 	{
-		ID: "eq-dva-36", Track: "DVA-C02", Variant: 3, Domain: "Serverless",
+		ID: "eq-dva-36", Track: "DVA-C03", Variant: 3, Domain: "Serverless",
 		Stem: "A Java/Python Lambda function suffers 1,800 ms cold starts when triggered infrequently. Which configuration keeps pre-initialized execution environments warm with predictable sub-50 ms startup?",
 		Options: []string{
 			"Configure Provisioned Concurrency on a published version or alias.",
@@ -305,9 +305,9 @@ var extraDVAQuestions = []ExamQuestion{
 		Explanation:  "Provisioned Concurrency pre-initializes execution environments ahead of traffic spikes (Reserved Concurrency does not prevent cold starts).",
 	},
 
-	// --- DVA-C02 Variant 4: Advanced Troubleshooting & Multi-Account (12) ---
+	// --- DVA-C03 Variant 4: Advanced Troubleshooting & Multi-Account (12) ---
 	{
-		ID: "eq-dva-37", Track: "DVA-C02", Variant: 4, Domain: "Serverless",
+		ID: "eq-dva-37", Track: "DVA-C03", Variant: 4, Domain: "Serverless",
 		Stem: "An asynchronous Lambda invocation (Event) triggered by S3 repeatedly fails with an unhandled KeyError. Where does AWS retry behavior send the event after 2 automatic retries fail—if configured?",
 		Options: []string{
 			"To an EventInvokeConfig OnFailure destination (SQS/SNS/Lambda/EventBridge) or Dead-Letter Queue (DLQ).",
@@ -319,7 +319,7 @@ var extraDVAQuestions = []ExamQuestion{
 		Explanation:  "Async Lambda invocations retry twice automatically; configuring Destinations (preferred) or a DLQ captures failed payloads for recovery.",
 	},
 	{
-		ID: "eq-dva-38", Track: "DVA-C02", Variant: 4, Domain: "Integration",
+		ID: "eq-dva-38", Track: "DVA-C03", Variant: 4, Domain: "Integration",
 		Stem: "An AWS Step Functions execution invokes a downstream manual approval webhook and must wait up to 48 hours for an external system to signal success or failure without billing for idle Lambda wait time. Which integration pattern implements this?",
 		Options: []string{
 			"Wait for Callback with Task Token (.waitForTaskToken) — the external system calls SendTaskSuccess or SendTaskFailure.",
@@ -327,12 +327,12 @@ var extraDVAQuestions = []ExamQuestion{
 			"Polling DynamoDB every 10 ms inside an Express Workflow.",
 			"Increasing API Gateway timeout to 48 hours.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Standard Workflows with .waitForTaskToken pause for up to 1 year at zero compute cost until SendTaskSuccess/Failure returns the token.",
+		CorrectIndex:      0,
+		Explanation:       "Standard Workflows with .waitForTaskToken pause for up to 1 year at zero compute cost until SendTaskSuccess/Failure returns the token.",
 		RelatedScenarioID: "m16-dva-stepfunctions-xray-logs",
 	},
 	{
-		ID: "eq-dva-39", Track: "DVA-C02", Variant: 4, Domain: "Observability",
+		ID: "eq-dva-39", Track: "DVA-C03", Variant: 4, Domain: "Observability",
 		Stem: "A payment saga workflow uses AWS X-Ray active tracing across API Gateway, Lambda, and DynamoDB. Developers want a dedicated X-Ray service map isolating ONLY traces that failed with HTTP 5xx faults. Which filter expression creates that group?",
 		Options: []string{
 			"fault = true",
@@ -340,12 +340,12 @@ var extraDVAQuestions = []ExamQuestion{
 			"user = 'admin'",
 			"region != 'us-east-1'",
 		},
-		CorrectIndex: 0,
-		Explanation:  "X-Ray distinguishes error (4xx) from fault (5xx/unhandled exceptions); filter expression 'fault = true' isolates failing server-side traces.",
+		CorrectIndex:      0,
+		Explanation:       "X-Ray distinguishes error (4xx) from fault (5xx/unhandled exceptions); filter expression 'fault = true' isolates failing server-side traces.",
 		RelatedScenarioID: "m16-dva-stepfunctions-xray-logs",
 	},
 	{
-		ID: "eq-dva-40", Track: "DVA-C02", Variant: 4, Domain: "Security",
+		ID: "eq-dva-40", Track: "DVA-C03", Variant: 4, Domain: "Security",
 		Stem: "An application calls AWS APIs directly using SigV4 and suddenly starts returning SignatureDoesNotMatch after deploying to a new container image. What is the most common non-credential cause?",
 		Options: []string{
 			"System clock skew (>5 minutes drift) or a modified request header/canonical URI after signing.",
@@ -357,7 +357,7 @@ var extraDVAQuestions = []ExamQuestion{
 		Explanation:  "SigV4 binds the signature to X-Amz-Date (within ~5–15 min skew), canonical path, query string, payload hash, and signed headers.",
 	},
 	{
-		ID: "eq-dva-41", Track: "DVA-C02", Variant: 4, Domain: "Database",
+		ID: "eq-dva-41", Track: "DVA-C03", Variant: 4, Domain: "Database",
 		Stem: "A developer builds an audit log trigger that asynchronously invokes a Lambda function every time an item is inserted or modified in DynamoDB. Which DynamoDB feature emits the ordered item-level change stream?",
 		Options: []string{
 			"DynamoDB Streams (NEW_AND_OLD_IMAGES / NEW_IMAGE) linked via a Lambda Event Source Mapping.",
@@ -369,7 +369,7 @@ var extraDVAQuestions = []ExamQuestion{
 		Explanation:  "DynamoDB Streams captures ordered mutations per item for 24 hours so Lambda can react cleanly via Event Source Mappings.",
 	},
 	{
-		ID: "eq-dva-42", Track: "DVA-C02", Variant: 4, Domain: "Streaming",
+		ID: "eq-dva-42", Track: "DVA-C03", Variant: 4, Domain: "Streaming",
 		Stem: "An SQS-triggered Lambda function is receiving empty polling responses frequently while driving up SQS ReceiveMessage API request charges. How do you eliminate empty short-polling calls?",
 		Options: []string{
 			"Enable SQS Long Polling by setting ReceiveMessageWaitTimeSeconds (up to 20 seconds).",
@@ -381,7 +381,7 @@ var extraDVAQuestions = []ExamQuestion{
 		Explanation:  "Long polling holds requests open up to 20 seconds until messages arrive, drastically reducing empty responses and API cost.",
 	},
 	{
-		ID: "eq-dva-43", Track: "DVA-C02", Variant: 4, Domain: "Development",
+		ID: "eq-dva-43", Track: "DVA-C03", Variant: 4, Domain: "Development",
 		Stem: "A microservice needs dynamic configuration flags updated at runtime without redeploying containers or restarting Lambda functions, with optional validation checks and gradual rollout baking periods. Which AWS service provides this?",
 		Options: []string{
 			"AWS AppConfig (part of Systems Manager) with deployment strategies and validators.",
@@ -393,7 +393,7 @@ var extraDVAQuestions = []ExamQuestion{
 		Explanation:  "AppConfig validates configuration schemas, rolls out changes progressively, and rolls back automatically on CloudWatch alarm breach.",
 	},
 	{
-		ID: "eq-dva-44", Track: "DVA-C02", Variant: 4, Domain: "Deployment",
+		ID: "eq-dva-44", Track: "DVA-C03", Variant: 4, Domain: "Deployment",
 		Stem: "An ECS service running in private subnets logs 'CannotPullContainerError: failed to resolve host 111111111111.dkr.ecr.us-east-1.amazonaws.com' when starting tasks with no NAT Gateway. Which VPC endpoints are required?",
 		Options: []string{
 			"Both Interface Endpoints (com.amazonaws.us-east-1.ecr.api and com.amazonaws.us-east-1.ecr.dkr) PLUS an S3 Gateway Endpoint for image layers.",
@@ -401,12 +401,12 @@ var extraDVAQuestions = []ExamQuestion{
 			"An Internet Gateway attached to an IAM Role.",
 			"A single Route 53 MX record.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "ECR control calls use ecr.api, Docker registry API uses ecr.dkr, and image layer blobs download from S3 via the S3 Gateway Endpoint.",
+		CorrectIndex:      0,
+		Explanation:       "ECR control calls use ecr.api, Docker registry API uses ecr.dkr, and image layer blobs download from S3 via the S3 Gateway Endpoint.",
 		RelatedScenarioID: "m4-ecr-private-vpce-pull",
 	},
 	{
-		ID: "eq-dva-45", Track: "DVA-C02", Variant: 4, Domain: "Security",
+		ID: "eq-dva-45", Track: "DVA-C03", Variant: 4, Domain: "Security",
 		Stem: "A developer accidentally committed an AWS secret access key inside a feature branch of a repository. What is the immediate remediation sequence?",
 		Options: []string{
 			"Deactivate/delete the compromised access key in IAM, audit CloudTrail for unauthorized usage, rotate affected credentials, and remove the secret from git history.",
@@ -418,7 +418,7 @@ var extraDVAQuestions = []ExamQuestion{
 		Explanation:  "Exposed keys must be deactivated/deleted immediately and investigated in CloudTrail; rewriting git history alone does not protect a live key.",
 	},
 	{
-		ID: "eq-dva-46", Track: "DVA-C02", Variant: 4, Domain: "Serverless",
+		ID: "eq-dva-46", Track: "DVA-C03", Variant: 4, Domain: "Serverless",
 		Stem: "An API Gateway REST API integrates with a Lambda function returning an object {statusCode: 200, body: 'ok'}. After updating the Lambda to emit plain text, API Gateway starts returning 502 Bad Gateway. Why?",
 		Options: []string{
 			"Lambda Proxy Integration requires the response JSON to include numeric statusCode, string body, and optional headers/isBase64Encoded.",
@@ -430,7 +430,7 @@ var extraDVAQuestions = []ExamQuestion{
 		Explanation:  "With AWS_PROXY integration, API Gateway strictly validates the Lambda return contract; missing statusCode or non-string body triggers 502.",
 	},
 	{
-		ID: "eq-dva-47", Track: "DVA-C02", Variant: 4, Domain: "Database",
+		ID: "eq-dva-47", Track: "DVA-C03", Variant: 4, Domain: "Database",
 		Stem: "Session tokens stored in DynamoDB expire after 24 hours, and the team wants expired items purged automatically with zero write capacity unit consumption. Which feature implements this?",
 		Options: []string{
 			"DynamoDB Time To Live (TTL) configured on an epoch-seconds Number attribute.",
@@ -442,7 +442,7 @@ var extraDVAQuestions = []ExamQuestion{
 		Explanation:  "DynamoDB TTL deletes expired items asynchronously in the background without consuming WCUs.",
 	},
 	{
-		ID: "eq-dva-48", Track: "DVA-C02", Variant: 4, Domain: "Integration",
+		ID: "eq-dva-48", Track: "DVA-C03", Variant: 4, Domain: "Integration",
 		Stem: "An application needs to route events from an SQS queue through a JSON filter and transformation step into a Step Functions state machine with zero custom polling Lambda code. Which AWS service provides this point-to-point glue?",
 		Options: []string{
 			"Amazon EventBridge Pipes.",

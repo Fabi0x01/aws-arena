@@ -2,7 +2,7 @@ id: m5-dva-cognito-app-client
 title: Missing Cognito User Pool App Client
 domain: Serverless
 difficulty: easy
-cert_tracks: [DVA-C02]
+cert_tracks: [DVA-C03]
 estimated_minutes: 10
 summary: Create an app client inside the portal-users Cognito User Pool so the web app can authenticate users.
 regions: [us-east-1]

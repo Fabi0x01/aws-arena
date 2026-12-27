@@ -1,22 +1,22 @@
 package study
 
 var extraSCSQuestions = []ExamQuestion{
-	// --- SCS-C02 Variant 2: Production Architecture & Operations (12) ---
+	// --- SCS-C03 Variant 2: Production Architecture & Operations (12) ---
 	{
-		ID: "eq-scs-13", Track: "SCS-C02", Variant: 2, Domain: "Detection",
+		ID: "eq-scs-13", Track: "SCS-C03", Variant: 2, Domain: "Detection",
 		Stem: "Security investigators want to verify that CloudTrail log files stored inside an S3 bucket have NOT been silently tampered with or deleted after delivery. Which CloudTrail feature provides cryptographic chain integrity verification?",
 		Options: []string{
 			"Enable CloudTrail Log File Integrity Validation (SHA-256 hash digest files signed with RSA).",
 			"Enable S3 CORS rules.",
 			"Lower CloudWatch alarm evaluation period to 1.",
-			"Turn off S3 Versioning on the audit bucket.",
+			"Switch the bucket storage class to S3 One Zone-IA immediately.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "CloudTrail log file validation emits signed hourly digest files allowing `aws cloudtrail validate-logs` to prove no log was modified or removed.",
+		CorrectIndex:      0,
+		Explanation:       "CloudTrail log file validation emits signed hourly digest files allowing `aws cloudtrail validate-logs` to prove no log was modified or removed.",
 		RelatedScenarioID: "m15-scs-cloudtrail-logging-enabled",
 	},
 	{
-		ID: "eq-scs-14", Track: "SCS-C02", Variant: 2, Domain: "IAM",
+		ID: "eq-scs-14", Track: "SCS-C03", Variant: 2, Domain: "IAM",
 		Stem: "An IAM auditor wants to identify every IAM role, S3 bucket policy, KMS key policy, and SQS queue policy in the account that grants unintended access to an external AWS account or public principal. Which tool continuously analyzes resource policies using automated reasoning?",
 		Options: []string{
 			"AWS IAM Access Analyzer.",
@@ -28,7 +28,7 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "IAM Access Analyzer uses mathematical automated reasoning to flag external-access and unused-access policies across accounts.",
 	},
 	{
-		ID: "eq-scs-15", Track: "SCS-C02", Variant: 2, Domain: "Encryption",
+		ID: "eq-scs-15", Track: "SCS-C03", Variant: 2, Domain: "Encryption",
 		Stem: "A compliance mandate forbids allowing cloud operators to disable or schedule deletion of the primary production KMS key unilaterally, and requires strict FIPS 140-3 Level 3 dedicated hardware HSM ownership where AWS has zero key visibility. Which service meets this?",
 		Options: []string{
 			"AWS CloudHSM (single-tenant dedicated FIPS 140-3 Level 3 HSM cluster).",
@@ -40,7 +40,7 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "CloudHSM provides dedicated single-tenant HSM hardware under exclusive customer cryptographic control.",
 	},
 	{
-		ID: "eq-scs-16", Track: "SCS-C02", Variant: 2, Domain: "Data",
+		ID: "eq-scs-16", Track: "SCS-C03", Variant: 2, Domain: "Data",
 		Stem: "An internal application reads secrets stored in AWS Secrets Manager encrypted by a customer-managed KMS key. Granting secretsmanager:GetSecretValue alone still fails with AccessDeniedException on decrypt. What second permission is needed?",
 		Options: []string{
 			"kms:Decrypt on the specific KMS key ARN encrypting that secret (plus kms:DescribeKey if inspecting metadata).",
@@ -48,12 +48,12 @@ var extraSCSQuestions = []ExamQuestion{
 			"ec2:CreateInternetGateway.",
 			"iam:CreateAccessKey.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Reading Secrets Manager secrets encrypted with a CMK requires both secretsmanager:GetSecretValue and kms:Decrypt permission.",
+		CorrectIndex:      0,
+		Explanation:       "Reading Secrets Manager secrets encrypted with a CMK requires both secretsmanager:GetSecretValue and kms:Decrypt permission.",
 		RelatedScenarioID: "m3-rds-secrets-ssm-audit",
 	},
 	{
-		ID: "eq-scs-17", Track: "SCS-C02", Variant: 2, Domain: "Edge",
+		ID: "eq-scs-17", Track: "SCS-C03", Variant: 2, Domain: "Edge",
 		Stem: "A public API behind an Application Load Balancer faces volumetric Layer 7 SQLi/XSS attacks and automated credential-stuffing bots. Which combination blocks these malicious requests directly at the edge/load balancer before reaching EC2?",
 		Options: []string{
 			"AWS WAFv2 Web ACL with AWS Managed Rule groups (CommonRuleSet, SQLiRuleSet, BotControl) and rate-based rules associated with the ALB.",
@@ -61,12 +61,12 @@ var extraSCSQuestions = []ExamQuestion{
 			"Disabling TLS on the ALB listener.",
 			"Turning on CloudTrail Insights only.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "WAFv2 inspects HTTP bodies, headers, and query strings with managed rules and rate-based blocking directly on ALB/CloudFront/API Gateway.",
+		CorrectIndex:      0,
+		Explanation:       "WAFv2 inspects HTTP bodies, headers, and query strings with managed rules and rate-based blocking directly on ALB/CloudFront/API Gateway.",
 		RelatedScenarioID: "m16-ans-wafv2-regional-alb-protect",
 	},
 	{
-		ID: "eq-scs-18", Track: "SCS-C02", Variant: 2, Domain: "NetworkSecurity",
+		ID: "eq-scs-18", Track: "SCS-C03", Variant: 2, Domain: "NetworkSecurity",
 		Stem: "Security requires stateful deep packet inspection, Suricata IDS/IPS rule filtering, and FQDN egress domain allow-listing directly inside the VPC network path. Which native AWS service delivers this?",
 		Options: []string{
 			"AWS Network Firewall.",
@@ -78,7 +78,7 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "AWS Network Firewall supports stateless/stateful Suricata-compatible rules, IPS signatures, and outbound TLS/SNI domain filtering.",
 	},
 	{
-		ID: "eq-scs-19", Track: "SCS-C02", Variant: 2, Domain: "IAM",
+		ID: "eq-scs-19", Track: "SCS-C03", Variant: 2, Domain: "IAM",
 		Stem: "An EC2 application needs access to AWS APIs, and security requires preventing SSRF (Server-Side Request Forgery) exploits from stealing temporary credentials from the instance metadata endpoint. Which EC2 setting blocks simple SSRF GET requests?",
 		Options: []string{
 			"Enforce IMDSv2 (HttpTokens=required) requiring a session-oriented PUT token header.",
@@ -90,7 +90,7 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "IMDSv2 mitigates SSRF by requiring an initial HTTP PUT request with a TTL header (X-aws-ec2-metadata-token-ttl-seconds) and blocking open GET proxies.",
 	},
 	{
-		ID: "eq-scs-20", Track: "SCS-C02", Variant: 2, Domain: "Detection",
+		ID: "eq-scs-20", Track: "SCS-C03", Variant: 2, Domain: "Detection",
 		Stem: "GuardDuty detects an active high-severity EC2 instance finding (CryptoCurrency:EC2/BitcoinTool.B!DNS). Security wants automated containment within seconds whenever this severity fires. Which event-driven pattern automates response?",
 		Options: []string{
 			"Amazon EventBridge rule matching GuardDuty Finding events triggering a Lambda/SSM Automation runbook that isolates the instance SG and snapshots EBS.",
@@ -98,12 +98,12 @@ var extraSCSQuestions = []ExamQuestion{
 			"Manually checking GuardDuty every Friday afternoon.",
 			"Deleting the CloudTrail trail immediately.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "GuardDuty emits findings to EventBridge in near real time, enabling automated SG quarantine, forensic EBS snapshots, and Slack/SNS alerts.",
+		CorrectIndex:      0,
+		Explanation:       "GuardDuty emits findings to EventBridge in near real time, enabling automated SG quarantine, forensic EBS snapshots, and Slack/SNS alerts.",
 		RelatedScenarioID: "m15-scs-guardduty-enable-detector",
 	},
 	{
-		ID: "eq-scs-21", Track: "SCS-C02", Variant: 2, Domain: "Encryption",
+		ID: "eq-scs-21", Track: "SCS-C03", Variant: 2, Domain: "Encryption",
 		Stem: "A KMS key policy in Account A omits the default root statement (`Principal: {AWS: arn:aws:iam::111111111111:root}`) and grants access exclusively to one IAM role `TempAdmin`. That role is accidentally deleted. What happens?",
 		Options: []string{
 			"The KMS key becomes unmanageable unless recovered via AWS Support because IAM policies alone cannot authorize access without the root delegation statement.",
@@ -115,7 +115,7 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "Unlike other AWS services, KMS key policies require explicit delegation to the account root ARN for IAM policies to apply; losing the sole key admin locks out management.",
 	},
 	{
-		ID: "eq-scs-22", Track: "SCS-C02", Variant: 2, Domain: "Compliance",
+		ID: "eq-scs-22", Track: "SCS-C03", Variant: 2, Domain: "Compliance",
 		Stem: "An organization must continuously track exact configuration changes over time (e.g., 'what did SG sg-123 allow on Tuesday at 14:00?') and evaluate automated compliance rules across hundreds of resources. Which service provides this?",
 		Options: []string{
 			"AWS Config with a Configuration Recorder and managed/custom Config Rules.",
@@ -123,12 +123,12 @@ var extraSCSQuestions = []ExamQuestion{
 			"AWS CodeBuild artifacts.",
 			"Amazon ElastiCache snapshots.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "AWS Config records resource configuration history snapshots and continuously evaluates compliance against rules.",
+		CorrectIndex:      0,
+		Explanation:       "AWS Config records resource configuration history snapshots and continuously evaluates compliance against rules.",
 		RelatedScenarioID: "m15-scs-config-recorder-compliance-rule",
 	},
 	{
-		ID: "eq-scs-23", Track: "SCS-C02", Variant: 2, Domain: "Edge",
+		ID: "eq-scs-23", Track: "SCS-C03", Variant: 2, Domain: "Edge",
 		Stem: "A company requires DDoS protection against large Layer 3/4 SYN floods plus Layer 7 HTTP floods on its CloudFront distributions and ALBs, along with 24/7 access to the AWS Shield Response Team (SRT) and DDoS cost protection. Which tier delivers this?",
 		Options: []string{
 			"AWS Shield Advanced.",
@@ -140,7 +140,7 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "Shield Standard covers common L3/L4 attacks automatically; Shield Advanced adds enhanced mitigation, SRT access, WAFv2 integration, and scaling-bill protection.",
 	},
 	{
-		ID: "eq-scs-24", Track: "SCS-C02", Variant: 2, Domain: "IAM",
+		ID: "eq-scs-24", Track: "SCS-C03", Variant: 2, Domain: "IAM",
 		Stem: "A GitHub Actions CI/CD workflow needs to deploy infrastructure into AWS without storing long-lived AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY secrets in GitHub. Which authentication mechanism should you configure?",
 		Options: []string{
 			"An IAM OpenID Connect (OIDC) identity provider trusting token.actions.githubusercontent.com and a role assumed via sts:AssumeRoleWithWebIdentity conditioned on repo/branch claims.",
@@ -152,9 +152,9 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "OIDC federation exchanges signed short-lived CI JWTs for temporary STS credentials scoped tightly to the exact repository and branch.",
 	},
 
-	// --- SCS-C02 Variant 3: Security, Resilience & Edge Cases (12) ---
+	// --- SCS-C03 Variant 3: Security, Resilience & Edge Cases (12) ---
 	{
-		ID: "eq-scs-25", Track: "SCS-C02", Variant: 3, Domain: "IAM",
+		ID: "eq-scs-25", Track: "SCS-C03", Variant: 3, Domain: "IAM",
 		Stem: "In AWS's official policy evaluation logic inside a single account, what overrides EVERY identity-based Allow, resource-based Allow, and session policy?",
 		Options: []string{
 			"An explicit Deny statement in ANY applicable policy (SCP, RCP, VPCE policy, resource policy, boundary, session policy, or identity policy).",
@@ -162,12 +162,12 @@ var extraSCSQuestions = []ExamQuestion{
 			"A longer policy name.",
 			"Calling sts:GetCallerIdentity first.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Explicit Deny always wins unconditionally across the entire IAM evaluation chain.",
+		CorrectIndex:      0,
+		Explanation:       "Explicit Deny always wins unconditionally across the entire IAM evaluation chain.",
 		RelatedScenarioID: "m1-iam-explicit-deny",
 	},
 	{
-		ID: "eq-scs-26", Track: "SCS-C02", Variant: 3, Domain: "Data",
+		ID: "eq-scs-26", Track: "SCS-C03", Variant: 3, Domain: "Data",
 		Stem: "A security team deploys an internal microservice storing customer PDFs in S3 and must prevent any caller from retrieving objects over unencrypted HTTP. Which S3 bucket policy condition enforces TLS?",
 		Options: []string{
 			"Effect=Deny on s3:* when condition Bool { aws:SecureTransport: 'false' }.",
@@ -179,7 +179,7 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "Denying requests where aws:SecureTransport is false forces all S3 API operations to use HTTPS/TLS.",
 	},
 	{
-		ID: "eq-scs-27", Track: "SCS-C02", Variant: 3, Domain: "Encryption",
+		ID: "eq-scs-27", Track: "SCS-C03", Variant: 3, Domain: "Encryption",
 		Stem: "Security requires issuing internal private TLS certificates for thousands of short-lived microservices (`*.svc.corp.internal`) with automated rotation and zero public CT log disclosure. Which AWS service serves as an internal Certificate Authority?",
 		Options: []string{
 			"AWS Private Certificate Authority (ACM Private CA).",
@@ -191,7 +191,7 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "AWS Private CA issues private X.509 certificates for internal workloads without publishing domains into public certificate transparency logs.",
 	},
 	{
-		ID: "eq-scs-28", Track: "SCS-C02", Variant: 3, Domain: "NetworkSecurity",
+		ID: "eq-scs-28", Track: "SCS-C03", Variant: 3, Domain: "NetworkSecurity",
 		Stem: "A forensics team suspects data exfiltration over DNS tunneling from a compromised EC2 instance inside a private VPC. Which Route 53 capability logs every DNS query resolved inside the VPC for threat hunting?",
 		Options: []string{
 			"Route 53 Resolver Query Logging delivering logs to CloudWatch Logs, S3, or Kinesis Firehose.",
@@ -203,7 +203,7 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "Resolver Query Logging records every queried domain name, record type, source IP, and response code across VPC subnets.",
 	},
 	{
-		ID: "eq-scs-29", Track: "SCS-C02", Variant: 3, Domain: "IAM",
+		ID: "eq-scs-29", Track: "SCS-C03", Variant: 3, Domain: "IAM",
 		Stem: "An application receives an opaque encoded authorization error message from AWS STS/EC2 after an AccessDenied failure. Which API decodes that message into human-readable policy evaluation JSON (for authorized security engineers)?",
 		Options: []string{
 			"sts:DecodeAuthorizationMessage.",
@@ -215,7 +215,7 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "STS DecodeAuthorizationMessage decrypts the encoded diagnostic blob explaining which policy statement denied the request.",
 	},
 	{
-		ID: "eq-scs-30", Track: "SCS-C02", Variant: 3, Domain: "Detection",
+		ID: "eq-scs-30", Track: "SCS-C03", Variant: 3, Domain: "Detection",
 		Stem: "An organization creates a central CloudTrail trail delivering logs to S3 bucket `arena-ct-logs-m15`, but CloudTrail reports 'InsufficientEncryptionPolicyException' / 'AccessDenied'. What bucket policy statements are required for CloudTrail delivery?",
 		Options: []string{
 			"Allow principal cloudtrail.amazonaws.com s3:GetBucketAcl on the bucket ARN and s3:PutObject on arn:aws:s3:::arena-ct-logs-m15/AWSLogs/<account-id>/* (plus kms:GenerateDataKey* if SSE-KMS encrypted).",
@@ -223,12 +223,12 @@ var extraSCSQuestions = []ExamQuestion{
 			"Disable HTTPS on the bucket policy.",
 			"Make the bucket public read-write.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "CloudTrail validates bucket ACL ownership before writing gzipped JSON logs under the AWSLogs prefix.",
+		CorrectIndex:      0,
+		Explanation:       "CloudTrail validates bucket ACL ownership before writing gzipped JSON logs under the AWSLogs prefix.",
 		RelatedScenarioID: "m16-sap-cloudtrail-kms-audit-lake",
 	},
 	{
-		ID: "eq-scs-31", Track: "SCS-C02", Variant: 3, Domain: "Compliance",
+		ID: "eq-scs-31", Track: "SCS-C03", Variant: 3, Domain: "Compliance",
 		Stem: "A developer builds custom container images and stores them in Amazon ECR. Security mandates scanning images for known OS and library CVEs immediately upon `docker push`. Which ECR repository setting enables this?",
 		Options: []string{
 			"Enable Scan on Push (or Enhanced Scanning powered by Amazon Inspector).",
@@ -240,7 +240,7 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "ECR image scanning inspects pushed layers automatically and surfaces CVE severity findings in ECR/Security Hub.",
 	},
 	{
-		ID: "eq-scs-32", Track: "SCS-C02", Variant: 3, Domain: "Data",
+		ID: "eq-scs-32", Track: "SCS-C03", Variant: 3, Domain: "Data",
 		Stem: "A team uploads sensitive employee spreadsheets into an S3 bucket and wants temporary per-operation cryptographic access granted to a specific worker role for 1 hour WITHOUT mutating the main KMS key policy. Which KMS feature handles delegated ephemeral key access?",
 		Options: []string{
 			"KMS Grants (kms:CreateGrant / kms:RetireGrant).",
@@ -252,7 +252,7 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "KMS Grants attach scoped, revocable, temporary cryptographic permissions programmatically without rewriting the master key policy.",
 	},
 	{
-		ID: "eq-scs-33", Track: "SCS-C02", Variant: 3, Domain: "IAM",
+		ID: "eq-scs-33", Track: "SCS-C03", Variant: 3, Domain: "IAM",
 		Stem: "An organization wants to enforce a hard baseline rule that NO resource in the account can be accessed from outside the organization—even if a local engineer accidentally puts Principal='*' on an S3 bucket policy. Which AWS Organizations policy type acts as a ceiling on resource-based policies?",
 		Options: []string{
 			"Resource Control Policies (RCPs).",
@@ -264,7 +264,7 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "RCPs complement SCPs by setting maximum available permissions on supported resource policies across all member accounts.",
 	},
 	{
-		ID: "eq-scs-34", Track: "SCS-C02", Variant: 3, Domain: "Edge",
+		ID: "eq-scs-34", Track: "SCS-C03", Variant: 3, Domain: "Edge",
 		Stem: "A financial app requires client browsers to supply a valid mutual TLS (mTLS) X.509 certificate before entering an API Gateway custom domain or ALB. How does mTLS strengthen authentication?",
 		Options: []string{
 			"Both client and server cryptographically verify each other's X.509 certificates during the TLS handshake before HTTP requests execute.",
@@ -276,7 +276,7 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "Mutual TLS enforces cryptographic client identity verification against a trusted CA bundle directly at the TLS termination layer.",
 	},
 	{
-		ID: "eq-scs-35", Track: "SCS-C02", Variant: 3, Domain: "NetworkSecurity",
+		ID: "eq-scs-35", Track: "SCS-C03", Variant: 3, Domain: "NetworkSecurity",
 		Stem: "During a penetration test, an auditor exploits a misconfigured EC2 instance and tries to reach another EC2 instance's PostgreSQL port 5432 in the same subnet. How should Security Groups be written to prevent lateral database access from compromised hosts?",
 		Options: []string{
 			"Allow inbound TCP/5432 on the DB Security Group strictly from the specific App tier Security Group ID (SG chaining), never from 0.0.0.0/0 or the entire VPC CIDR.",
@@ -284,12 +284,12 @@ var extraSCSQuestions = []ExamQuestion{
 			"Disable Security Groups and rely on /etc/hosts.",
 			"Place the DB in a public subnet with an Elastic IP.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "SG-to-SG referencing enforces least-privilege micro-segmentation that tracks authorized app ENIs dynamically.",
+		CorrectIndex:      0,
+		Explanation:       "SG-to-SG referencing enforces least-privilege micro-segmentation that tracks authorized app ENIs dynamically.",
 		RelatedScenarioID: "m5-ans-sg-chaining-tiered",
 	},
 	{
-		ID: "eq-scs-36", Track: "SCS-C02", Variant: 3, Domain: "Detection",
+		ID: "eq-scs-36", Track: "SCS-C03", Variant: 3, Domain: "Detection",
 		Stem: "A security operations team stores encrypted VPC Flow Logs and CloudTrail logs in S3 and needs to detect unauthorized privilege escalations (AttachRolePolicy, CreateAccessKey) in near real time. Which lightweight AWS path works directly off CloudTrail events?",
 		Options: []string{
 			"Amazon EventBridge rules matching AWS API Call via CloudTrail events routing to SNS/Lambda/Security Hub.",
@@ -301,9 +301,9 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "Management events flow directly into EventBridge enabling instant alerting and remediation on high-risk IAM mutations.",
 	},
 
-	// --- SCS-C02 Variant 4: Advanced Troubleshooting & Multi-Account (12) ---
+	// --- SCS-C03 Variant 4: Advanced Troubleshooting & Multi-Account (12) ---
 	{
-		ID: "eq-scs-37", Track: "SCS-C02", Variant: 4, Domain: "NetworkSecurity",
+		ID: "eq-scs-37", Track: "SCS-C03", Variant: 4, Domain: "NetworkSecurity",
 		Stem: "A security engineer updates a production Transit Gateway route table to stop accidental east-west leaks from Sandbox (`10.220.0.0/16`). Simply deleting the static route still allows propagated routes to match. Which route type guarantees packets to `10.220.0.0/16` are dropped unconditionally?",
 		Options: []string{
 			"A static Blackhole route for `10.220.0.0/16` in the Production TGW route table.",
@@ -311,12 +311,12 @@ var extraSCSQuestions = []ExamQuestion{
 			"An S3 Gateway Endpoint route.",
 			"A Route 53 CNAME record.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Explicit static blackhole routes override broader propagated routes and drop matching packets silently inside the Transit Gateway.",
+		CorrectIndex:      0,
+		Explanation:       "Explicit static blackhole routes override broader propagated routes and drop matching packets silently inside the Transit Gateway.",
 		RelatedScenarioID: "m16-ans-tgw-blackhole-prod-isolation",
 	},
 	{
-		ID: "eq-scs-38", Track: "SCS-C02", Variant: 4, Domain: "IAM",
+		ID: "eq-scs-38", Track: "SCS-C03", Variant: 4, Domain: "IAM",
 		Stem: "An engineer attaches `AppTeamBoundary` (allowing only `s3:*`) as a Permissions Boundary to `DelegatedAppRole` (which has an inline `*:*` Allow policy). What is the resulting effective access for `s3:PutObject` and `iam:CreateUser`?",
 		Options: []string{
 			"s3:PutObject is ALLOWED (present in both identity policy and boundary); iam:CreateUser is DENIED (absent from boundary).",
@@ -324,12 +324,12 @@ var extraSCSQuestions = []ExamQuestion{
 			"Both are denied because boundaries block all S3 calls.",
 			"iam:CreateUser is allowed while s3:PutObject is denied.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Effective permissions are the intersection of the identity policy and the permissions boundary (plus any SCP/RCP/resource constraints).",
+		CorrectIndex:      0,
+		Explanation:       "Effective permissions are the intersection of the identity policy and the permissions boundary (plus any SCP/RCP/resource constraints).",
 		RelatedScenarioID: "m16-sap-iam-boundary-delegated-admin",
 	},
 	{
-		ID: "eq-scs-39", Track: "SCS-C02", Variant: 4, Domain: "Edge",
+		ID: "eq-scs-39", Track: "SCS-C03", Variant: 4, Domain: "Edge",
 		Stem: "A public TLS certificate requested in ACM for `edge.corp.arena` stays stuck in PENDING_VALIDATION while the ALB awaits attachment. What exact troubleshooting step resolves it?",
 		Options: []string{
 			"Call acm:DescribeCertificate to inspect DomainValidationOptions and insert the exact CNAME record into Route 53.",
@@ -337,12 +337,12 @@ var extraSCSQuestions = []ExamQuestion{
 			"Rotate the KMS account default key.",
 			"Attach an EBS volume to the ALB.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "ACM DNS validation requires the exact CNAME name/value generated per certificate domain to be resolvable in DNS.",
+		CorrectIndex:      0,
+		Explanation:       "ACM DNS validation requires the exact CNAME name/value generated per certificate domain to be resolvable in DNS.",
 		RelatedScenarioID: "m16-ans-acm-dns-cname-validation",
 	},
 	{
-		ID: "eq-scs-40", Track: "SCS-C02", Variant: 4, Domain: "IncidentResponse",
+		ID: "eq-scs-40", Track: "SCS-C03", Variant: 4, Domain: "IncidentResponse",
 		Stem: "An EC2 instance is suspected of malware infection. In what order should a responder isolate and preserve forensic memory/disk evidence safely?",
 		Options: []string{
 			"Place the instance in a dedicated zero-ingress/zero-egress quarantine Security Group (no internet), detach from ASG, capture volatile memory/logs if feasible, create EBS snapshots, and analyze from a separate isolated forensic account.",
@@ -354,7 +354,7 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "Isolating the SG halts C2/exfiltration without destroying volatile state; detaching from ASG stops auto-replacement; snapshots preserve disk evidence.",
 	},
 	{
-		ID: "eq-scs-41", Track: "SCS-C02", Variant: 4, Domain: "Encryption",
+		ID: "eq-scs-41", Track: "SCS-C03", Variant: 4, Domain: "Encryption",
 		Stem: "A developer encrypts an S3 object using a customer-managed KMS key (SSE-KMS) in Account A. Later, a Lambda function in Account B with `s3:GetObject` on the bucket tries to download the object and fails with AccessDenied. What missing permission causes this?",
 		Options: []string{
 			"kms:Decrypt permission in BOTH Account A's KMS key policy (trusting Account B) AND Account B's Lambda IAM execution role.",
@@ -362,12 +362,12 @@ var extraSCSQuestions = []ExamQuestion{
 			"route53:ListHostedZones on Account A.",
 			"ec2:CreateVpc on Account B.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "SSE-KMS decryption requires KMS key authorization in addition to S3 read permissions, unlike SSE-S3.",
+		CorrectIndex:      0,
+		Explanation:       "SSE-KMS decryption requires KMS key authorization in addition to S3 read permissions, unlike SSE-S3.",
 		RelatedScenarioID: "m5-saa-s3-kms-decrypt-policy",
 	},
 	{
-		ID: "eq-scs-42", Track: "SCS-C02", Variant: 4, Domain: "Compliance",
+		ID: "eq-scs-42", Track: "SCS-C03", Variant: 4, Domain: "Compliance",
 		Stem: "A security audit runs AWS Config rule `s3-bucket-public-read-prohibited` and flags 3 legacy buckets as NON_COMPLIANT. Which single bucket-level setting neutralizes public bucket policies AND public ACLs simultaneously?",
 		Options: []string{
 			"S3 Block Public Access with all four flags (BlockPublicAcls, IgnorePublicAcls, BlockPublicPolicy, RestrictPublicBuckets) set to true.",
@@ -375,12 +375,12 @@ var extraSCSQuestions = []ExamQuestion{
 			"Disabling S3 server access logging.",
 			"Setting bucket CORS AllowedOrigins to '*'.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Enabling all four S3 Block Public Access flags immediately overrides public ACLs and public policies at bucket or account level.",
+		CorrectIndex:      0,
+		Explanation:       "Enabling all four S3 Block Public Access flags immediately overrides public ACLs and public policies at bucket or account level.",
 		RelatedScenarioID: "m15-saa-s3-public-access-block-versioning",
 	},
 	{
-		ID: "eq-scs-43", Track: "SCS-C02", Variant: 4, Domain: "IAM",
+		ID: "eq-scs-43", Track: "SCS-C03", Variant: 4, Domain: "IAM",
 		Stem: "An attacker gains access to a developer's CI role that has `iam:PassRole` on `*` and `lambda:CreateFunction`. Why is this combination considered a classic privilege-escalation path?",
 		Options: []string{
 			"The attacker can create a Lambda function bound to a higher-privileged IAM role (such as AdministratorAccess) and invoke it to execute arbitrary admin API calls.",
@@ -392,11 +392,11 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "Unscoped iam:PassRole paired with compute creation APIs lets callers escalate to the most privileged assumable service role in the account.",
 	},
 	{
-		ID: "eq-scs-44", Track: "SCS-C02", Variant: 4, Domain: "Data",
+		ID: "eq-scs-44", Track: "SCS-C03", Variant: 4, Domain: "Data",
 		Stem: "An auditor wants to guarantee that NO developer can view plaintext database passwords inside CloudFormation templates, Lambda env vars, or Git repos, while keeping RDS credentials rotated automatically. What should replace hardcoded secrets?",
 		Options: []string{
 			"AWS Secrets Manager dynamic references (or SDK fetch at runtime) with automatic rotation enabled.",
-			"Plaintext JSON committed to a private README.",
+			"Unencrypted SSM Standard parameters stored without KMS keys.",
 			"Base64 strings inside EC2 tags.",
 			"ROT13 obfuscation inside Terraform locals.",
 		},
@@ -404,7 +404,7 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "Secrets Manager stores encrypted secrets outside source control and handles scheduled automatic rotation cleanly.",
 	},
 	{
-		ID: "eq-scs-45", Track: "SCS-C02", Variant: 4, Domain: "NetworkSecurity",
+		ID: "eq-scs-45", Track: "SCS-C03", Variant: 4, Domain: "NetworkSecurity",
 		Stem: "A compliance team notices a newly created EC2 Security Group allows TCP/443 from 10.0.0.0/8, yet outbound HTTPS API calls to an external webhook still work even with zero explicit inbound rules for the return port. Why?",
 		Options: []string{
 			"Security Groups are stateful — return packets for an allowed outbound connection are automatically tracked and permitted back in.",
@@ -416,7 +416,7 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "Unlike stateless NACLs, Security Groups maintain connection-tracking tables and permit return traffic automatically.",
 	},
 	{
-		ID: "eq-scs-46", Track: "SCS-C02", Variant: 4, Domain: "Governance",
+		ID: "eq-scs-46", Track: "SCS-C03", Variant: 4, Domain: "Governance",
 		Stem: "A security team sets up fine-grained authorization for a multi-tenant SaaS API using declarative policy-as-code evaluated independently of AWS IAM. Which AWS service uses the Cedar policy language for application authorization?",
 		Options: []string{
 			"Amazon Verified Permissions (AVP).",
@@ -428,7 +428,7 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "Amazon Verified Permissions evaluates application-level RBAC/ABAC authorization policies written in Cedar.",
 	},
 	{
-		ID: "eq-scs-47", Track: "SCS-C02", Variant: 4, Domain: "Detection",
+		ID: "eq-scs-47", Track: "SCS-C03", Variant: 4, Domain: "Detection",
 		Stem: "An incident responder needs to inspect which IAM principal executed `DeleteTrail` or `StopLogging` inside the last 72 hours across the current region. Which read-only CloudTrail API returns structured management events?",
 		Options: []string{
 			"cloudtrail:LookupEvents filtering by EventName.",
@@ -440,7 +440,7 @@ var extraSCSQuestions = []ExamQuestion{
 		Explanation:  "CloudTrail LookupEvents queries the last 90 days of management events by event name, username, resource, or time range.",
 	},
 	{
-		ID: "eq-scs-48", Track: "SCS-C02", Variant: 4, Domain: "Encryption",
+		ID: "eq-scs-48", Track: "SCS-C03", Variant: 4, Domain: "Encryption",
 		Stem: "A company is migrating workloads to AWS and asks for the difference between SSE-S3, SSE-KMS, and SSE-C for S3 object encryption. Which statement is accurate?",
 		Options: []string{
 			"SSE-KMS adds CloudTrail key-usage auditing, customer-managed key policies, and controlled rotation/grants beyond SSE-S3; SSE-C requires the client to supply and manage the encryption key on every request.",

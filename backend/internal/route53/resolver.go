@@ -433,14 +433,18 @@ func (h *resolverHandler) HandleAWS(w http.ResponseWriter, r *http.Request, p *g
 		return true
 
 	case "DeleteFirewallDomainList":
-		var req struct{ FirewallDomainListId string `json:"FirewallDomainListId"` }
+		var req struct {
+			FirewallDomainListId string `json:"FirewallDomainListId"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		_ = h.s.ec2Store.Delete(ctx, sid, fwDomainListKind, req.FirewallDomainListId)
 		writeResJSON(w, http.StatusOK, map[string]any{"FirewallDomainList": map[string]any{"Id": req.FirewallDomainListId, "Status": "DELETING"}})
 		return true
 
 	case "CreateFirewallRuleGroup":
-		var req struct{ Name string `json:"Name"` }
+		var req struct {
+			Name string `json:"Name"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		rg := FirewallRuleGroup{
 			Id:     resRandID("rslvr-frg"),

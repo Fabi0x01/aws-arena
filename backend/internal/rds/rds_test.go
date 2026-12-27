@@ -64,15 +64,15 @@ func TestRDSLifecycleAuroraProxyAndIAMAuth(t *testing.T) {
 
 	// Writer & Reader Instances (real fake containers in VPC subnet)
 	code, instXML := call("CreateDBInstance", url.Values{
-		"DBInstanceIdentifier":          {"db-w"},
-		"DBClusterIdentifier":           {"aur1"},
-		"Engine":                        {"aurora-postgresql"},
-		"MasterUsername":                {"admin"},
-		"MasterUserPassword":            {"secret123"},
-		"DBSubnetGroupName":             {"db-subs"},
-		"VpcSecurityGroupIds.member.1":  {"sg-db"},
-		"StorageEncrypted":              {"true"},
-		"BackupRetentionPeriod":         {"7"},
+		"DBInstanceIdentifier":         {"db-w"},
+		"DBClusterIdentifier":          {"aur1"},
+		"Engine":                       {"aurora-postgresql"},
+		"MasterUsername":               {"admin"},
+		"MasterUserPassword":           {"secret123"},
+		"DBSubnetGroupName":            {"db-subs"},
+		"VpcSecurityGroupIds.member.1": {"sg-db"},
+		"StorageEncrypted":             {"true"},
+		"BackupRetentionPeriod":        {"7"},
 	})
 	if code != 200 || !strings.Contains(instXML, "<Port>5432</Port>") {
 		t.Fatalf("CreateDBInstance failed: %d %s", code, instXML)

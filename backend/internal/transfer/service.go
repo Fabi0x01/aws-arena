@@ -379,12 +379,17 @@ type s3FileInfo struct {
 	dir  bool
 }
 
-func (fi s3FileInfo) Name() string      { return fi.name }
-func (fi s3FileInfo) Size() int64       { return fi.size }
-func (fi s3FileInfo) Mode() os.FileMode { if fi.dir { return os.ModeDir | 0o755 }; return 0o644 }
+func (fi s3FileInfo) Name() string { return fi.name }
+func (fi s3FileInfo) Size() int64  { return fi.size }
+func (fi s3FileInfo) Mode() os.FileMode {
+	if fi.dir {
+		return os.ModeDir | 0o755
+	}
+	return 0o644
+}
 func (fi s3FileInfo) ModTime() time.Time { return time.Now() }
-func (fi s3FileInfo) IsDir() bool       { return fi.dir }
-func (fi s3FileInfo) Sys() any          { return nil }
+func (fi s3FileInfo) IsDir() bool        { return fi.dir }
+func (fi s3FileInfo) Sys() any           { return nil }
 
 type listerAt []os.FileInfo
 
@@ -477,7 +482,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DescribeServer":
-		var req struct{ ServerId string `json:"ServerId"` }
+		var req struct {
+			ServerId string `json:"ServerId"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var srv Server
 		if !s.get(ctx, sid, acct, reg, kindServer, req.ServerId, &srv) {
@@ -488,7 +495,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "StartServer":
-		var req struct{ ServerId string `json:"ServerId"` }
+		var req struct {
+			ServerId string `json:"ServerId"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var srv Server
 		if s.get(ctx, sid, acct, reg, kindServer, req.ServerId, &srv) {
@@ -502,7 +511,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "StopServer":
-		var req struct{ ServerId string `json:"ServerId"` }
+		var req struct {
+			ServerId string `json:"ServerId"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		s.stopSFTPListener(sid, req.ServerId)
 		var srv Server
@@ -514,7 +525,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DeleteServer":
-		var req struct{ ServerId string `json:"ServerId"` }
+		var req struct {
+			ServerId string `json:"ServerId"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		s.stopSFTPListener(sid, req.ServerId)
 		s.del(ctx, sid, acct, reg, kindServer, req.ServerId)
@@ -581,7 +594,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "ListUsers":
-		var req struct{ ServerId string `json:"ServerId"` }
+		var req struct {
+			ServerId string `json:"ServerId"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		all := list[User](ctx, s, sid, acct, reg, kindUser)
 		out := make([]User, 0)

@@ -2,7 +2,7 @@ id: m1-iam-explicit-deny
 title: Fix IAM Explicit Deny & KMS Key Policy Lockout
 domain: Security
 difficulty: medium
-cert_tracks: [SAA-C03, SCS-C02, DVA-C02]
+cert_tracks: [SAA-C03, SCS-C03, DVA-C03]
 estimated_minutes: 10
 summary: Diagnose why an application role cannot decrypt KMS-protected S3 objects despite broad S3 permissions.
 regions:

@@ -174,7 +174,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DescribeAccelerator":
-		var req struct{ AcceleratorArn string `json:"AcceleratorArn"` }
+		var req struct {
+			AcceleratorArn string `json:"AcceleratorArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var acc Accelerator
 		if !s.get(ctx, sid, acct, kindAcc, lastSeg(req.AcceleratorArn, "/"), &acc) {
@@ -208,7 +210,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DeleteAccelerator":
-		var req struct{ AcceleratorArn string `json:"AcceleratorArn"` }
+		var req struct {
+			AcceleratorArn string `json:"AcceleratorArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		s.del(ctx, sid, acct, kindAcc, lastSeg(req.AcceleratorArn, "/"))
 		writeJSON(w, 200, map[string]any{})
@@ -241,7 +245,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "ListListeners":
-		var req struct{ AcceleratorArn string `json:"AcceleratorArn"` }
+		var req struct {
+			AcceleratorArn string `json:"AcceleratorArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		all := list[Listener](ctx, s, sid, acct, kindLis)
 		out := make([]Listener, 0)
@@ -254,7 +260,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DescribeListener":
-		var req struct{ ListenerArn string `json:"ListenerArn"` }
+		var req struct {
+			ListenerArn string `json:"ListenerArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var l Listener
 		if !s.get(ctx, sid, acct, kindLis, lastSeg(req.ListenerArn, "/"), &l) {
@@ -282,7 +290,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DeleteListener":
-		var req struct{ ListenerArn string `json:"ListenerArn"` }
+		var req struct {
+			ListenerArn string `json:"ListenerArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		s.del(ctx, sid, acct, kindLis, lastSeg(req.ListenerArn, "/"))
 		writeJSON(w, 200, map[string]any{})
@@ -313,7 +323,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "ListEndpointGroups":
-		var req struct{ ListenerArn string `json:"ListenerArn"` }
+		var req struct {
+			ListenerArn string `json:"ListenerArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		all := list[EndpointGroup](ctx, s, sid, acct, kindGroup)
 		out := make([]EndpointGroup, 0)
@@ -326,7 +338,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DescribeEndpointGroup":
-		var req struct{ EndpointGroupArn string `json:"EndpointGroupArn"` }
+		var req struct {
+			EndpointGroupArn string `json:"EndpointGroupArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var eg EndpointGroup
 		if !s.get(ctx, sid, acct, kindGroup, lastSeg(req.EndpointGroupArn, "/"), &eg) {
@@ -358,7 +372,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DeleteEndpointGroup":
-		var req struct{ EndpointGroupArn string `json:"EndpointGroupArn"` }
+		var req struct {
+			EndpointGroupArn string `json:"EndpointGroupArn"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		s.del(ctx, sid, acct, kindGroup, lastSeg(req.EndpointGroupArn, "/"))
 		writeJSON(w, 200, map[string]any{})

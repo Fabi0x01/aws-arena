@@ -211,8 +211,8 @@ func TestEC2PaginationAcrossDescribeOperations(t *testing.T) {
 	var ltIDs []string
 	for i := 1; i <= 3; i++ {
 		body := call(url.Values{
-			"Action":                         {"CreateLaunchTemplate"},
-			"LaunchTemplateName":             {fmt.Sprintf("lt-%d", i)},
+			"Action":                          {"CreateLaunchTemplate"},
+			"LaunchTemplateName":              {fmt.Sprintf("lt-%d", i)},
 			"LaunchTemplateData.InstanceType": {"t3.micro"},
 		})
 		ltIDs = append(ltIDs, extractXMLTag(body, "launchTemplateId"))
@@ -300,11 +300,11 @@ func TestEC2WildcardFiltersAndIDParams(t *testing.T) {
 	}
 
 	vpcID := extractXMLTag(call(url.Values{
-		"Action":                         {"CreateVpc"},
-		"CidrBlock":                      {"10.10.0.0/16"},
+		"Action":                          {"CreateVpc"},
+		"CidrBlock":                       {"10.10.0.0/16"},
 		"TagSpecification.1.ResourceType": {"vpc"},
-		"TagSpecification.1.Tag.1.Key":   {"Env"},
-		"TagSpecification.1.Tag.1.Value": {"prod-east"},
+		"TagSpecification.1.Tag.1.Key":    {"Env"},
+		"TagSpecification.1.Tag.1.Value":  {"prod-east"},
 	}), "vpcId")
 	subID := extractXMLTag(call(url.Values{
 		"Action":    {"CreateSubnet"},
@@ -324,22 +324,22 @@ func TestEC2WildcardFiltersAndIDParams(t *testing.T) {
 
 	// Wildcard group-name filter on DescribeSecurityGroups: web-?-sg
 	sg1 := extractXMLTag(call(url.Values{
-		"Action":                         {"CreateSecurityGroup"},
-		"VpcId":                          {vpcID},
-		"GroupName":                      {"web-1-sg"},
-		"GroupDescription":               {"web tier"},
+		"Action":                          {"CreateSecurityGroup"},
+		"VpcId":                           {vpcID},
+		"GroupName":                       {"web-1-sg"},
+		"GroupDescription":                {"web tier"},
 		"TagSpecification.1.ResourceType": {"security-group"},
-		"TagSpecification.1.Tag.1.Key":   {"Env"},
-		"TagSpecification.1.Tag.1.Value": {"prod-web"},
+		"TagSpecification.1.Tag.1.Key":    {"Env"},
+		"TagSpecification.1.Tag.1.Value":  {"prod-web"},
 	}), "groupId")
 	sg2 := extractXMLTag(call(url.Values{
-		"Action":                         {"CreateSecurityGroup"},
-		"VpcId":                          {vpcID},
-		"GroupName":                      {"web-12-sg"},
-		"GroupDescription":               {"other tier"},
+		"Action":                          {"CreateSecurityGroup"},
+		"VpcId":                           {vpcID},
+		"GroupName":                       {"web-12-sg"},
+		"GroupDescription":                {"other tier"},
 		"TagSpecification.1.ResourceType": {"security-group"},
-		"TagSpecification.1.Tag.1.Key":   {"Owner"},
-		"TagSpecification.1.Tag.1.Value": {"staging-api"},
+		"TagSpecification.1.Tag.1.Key":    {"Owner"},
+		"TagSpecification.1.Tag.1.Value":  {"staging-api"},
 	}), "groupId")
 
 	sgWild := call(url.Values{

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,12 +24,12 @@ const (
 )
 
 type IdentityPool struct {
-	IdentityPoolId               string            `json:"IdentityPoolId"`
-	IdentityPoolName             string            `json:"IdentityPoolName"`
-	AllowUnauthenticatedIdentities bool            `json:"AllowUnauthenticatedIdentities"`
-	CognitoIdentityProviders     []map[string]any  `json:"CognitoIdentityProviders,omitempty"`
-	Roles                        map[string]string `json:"_roles,omitempty"`
-	IdentityPoolTags             map[string]string `json:"IdentityPoolTags,omitempty"`
+	IdentityPoolId                 string            `json:"IdentityPoolId"`
+	IdentityPoolName               string            `json:"IdentityPoolName"`
+	AllowUnauthenticatedIdentities bool              `json:"AllowUnauthenticatedIdentities"`
+	CognitoIdentityProviders       []map[string]any  `json:"CognitoIdentityProviders,omitempty"`
+	Roles                          map[string]string `json:"_roles,omitempty"`
+	IdentityPoolTags               map[string]string `json:"IdentityPoolTags,omitempty"`
 }
 
 type IdentityRecord struct {
@@ -142,7 +143,9 @@ func (s *IdentityService) HandleAWS(w http.ResponseWriter, r *http.Request, p *g
 		return true
 
 	case "DescribeIdentityPool":
-		var req struct{ IdentityPoolId string `json:"IdentityPoolId"` }
+		var req struct {
+			IdentityPoolId string `json:"IdentityPoolId"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var pool IdentityPool
 		if !s.get(ctx, sid, acct, reg, kindIdentityPool, req.IdentityPoolId, &pool) {
@@ -166,7 +169,9 @@ func (s *IdentityService) HandleAWS(w http.ResponseWriter, r *http.Request, p *g
 		return true
 
 	case "DeleteIdentityPool":
-		var req struct{ IdentityPoolId string `json:"IdentityPoolId"` }
+		var req struct {
+			IdentityPoolId string `json:"IdentityPoolId"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		s.del(ctx, sid, acct, reg, kindIdentityPool, req.IdentityPoolId)
 		writeJSON(w, 200, map[string]any{})
@@ -189,7 +194,9 @@ func (s *IdentityService) HandleAWS(w http.ResponseWriter, r *http.Request, p *g
 		return true
 
 	case "GetIdentityPoolRoles":
-		var req struct{ IdentityPoolId string `json:"IdentityPoolId"` }
+		var req struct {
+			IdentityPoolId string `json:"IdentityPoolId"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var pool IdentityPool
 		if !s.get(ctx, sid, acct, reg, kindIdentityPool, req.IdentityPoolId, &pool) {
@@ -243,8 +250,31 @@ func (s *IdentityService) HandleAWS(w http.ResponseWriter, r *http.Request, p *g
 			return true
 		}
 		roleARN := pool.Roles["unauthenticated"]
-		if len(req.Logins) > 0 && pool.Roles["authenticated"] != "" {
-			roleARN = pool.Roles["authenticated"]
+		if len(req.Logins) == 0 {
+			if !pool.AllowUnauthenticatedIdentities {
+				writeErr(w, 400, "NotAuthorizedException", "Unauthenticated access is not supported for this identity pool")
+				return true
+			}
+		} else {
+			allowedProviders := map[string]bool{}
+			for _, prov := range pool.CognitoIdentityProviders {
+				if pn, _ := prov["ProviderName"].(string); strings.TrimSpace(pn) != "" {
+					allowedProviders[strings.TrimSpace(pn)] = true
+				}
+			}
+			for provider, tok := range req.Logins {
+				if strings.TrimSpace(provider) == "" || strings.TrimSpace(tok) == "" {
+					writeErr(w, 400, "NotAuthorizedException", "Invalid login provider or empty token")
+					return true
+				}
+				if len(allowedProviders) > 0 && !allowedProviders[strings.TrimSpace(provider)] {
+					writeErr(w, 400, "NotAuthorizedException", "Login provider is not configured for this identity pool")
+					return true
+				}
+			}
+			if pool.Roles["authenticated"] != "" {
+				roleARN = pool.Roles["authenticated"]
+			}
 		}
 		s.mu.RLock()
 		assumer := s.assumer

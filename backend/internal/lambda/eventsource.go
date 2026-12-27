@@ -28,10 +28,10 @@ type Poller struct {
 	mu            sync.Mutex
 	onStateChange func(sessionID, accountID, region, op string)
 	cancels       map[string]context.CancelFunc
-	dones     map[string]chan struct{}
-	stopped   map[string]bool
-	credCache map[string]*sts.CallerIdentity
-	shardIter map[string]string
+	dones         map[string]chan struct{}
+	stopped       map[string]bool
+	credCache     map[string]*sts.CallerIdentity
+	shardIter     map[string]string
 }
 
 func NewPoller(svc *Service, gw *gateway.Gateway, stsSvc *sts.Service) *Poller {

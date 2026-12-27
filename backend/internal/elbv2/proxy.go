@@ -14,8 +14,8 @@ import (
 )
 
 const (
-	TunnelPort        = 15001
-	TunnelTokenHeader = "X-Arena-Tunnel-Token"
+	TunnelPort         = 15001
+	TunnelTokenHeader  = "X-Arena-Tunnel-Token"
 	defaultDialTimeout = 5 * time.Second
 )
 

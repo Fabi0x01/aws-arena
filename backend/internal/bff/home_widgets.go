@@ -355,11 +355,11 @@ func (h *Handler) registerHomeWidgetsRoutes() {
 				if json.Unmarshal([]byte(b), &parsed) == nil {
 					for _, ev := range parsed.Events {
 						var detail struct {
-							EventTime        string `json:"eventTime"`
-							EventSource      string `json:"eventSource"`
-							EventName        string `json:"eventName"`
-							ErrorCode        string `json:"errorCode"`
-							UserIdentity     struct {
+							EventTime    string `json:"eventTime"`
+							EventSource  string `json:"eventSource"`
+							EventName    string `json:"eventName"`
+							ErrorCode    string `json:"errorCode"`
+							UserIdentity struct {
 								ARN string `json:"arn"`
 							} `json:"userIdentity"`
 							ResponseElements struct {

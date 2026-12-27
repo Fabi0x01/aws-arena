@@ -336,14 +336,14 @@ func TestELBv2RichRulesActionsLambdaStickyCertsAndHealthThresholds(t *testing.T)
 
 	// HTTP listener (port 80) + HTTPS listener (port 443) with Certificates/SslPolicy/AlpnPolicy.
 	lsHTTP := extractTag(call(url.Values{
-		"Action":                                           {"CreateListener"},
-		"LoadBalancerArn":                                  {lbARN},
-		"Port":                                             {"80"},
-		"Protocol":                                         {"HTTP"},
-		"DefaultActions.member.1.Type":                     {"redirect"},
-		"DefaultActions.member.1.RedirectConfig.Protocol":  {"HTTPS"},
-		"DefaultActions.member.1.RedirectConfig.Port":      {"443"},
-		"DefaultActions.member.1.RedirectConfig.Path":      {"/secure"},
+		"Action":                       {"CreateListener"},
+		"LoadBalancerArn":              {lbARN},
+		"Port":                         {"80"},
+		"Protocol":                     {"HTTP"},
+		"DefaultActions.member.1.Type": {"redirect"},
+		"DefaultActions.member.1.RedirectConfig.Protocol":   {"HTTPS"},
+		"DefaultActions.member.1.RedirectConfig.Port":       {"443"},
+		"DefaultActions.member.1.RedirectConfig.Path":       {"/secure"},
 		"DefaultActions.member.1.RedirectConfig.StatusCode": {"HTTP_301"},
 	}).Body.String(), "ListenerArn")
 	if lsHTTP == "" {
@@ -351,14 +351,14 @@ func TestELBv2RichRulesActionsLambdaStickyCertsAndHealthThresholds(t *testing.T)
 	}
 	certARN := "arn:aws:acm:us-east-1:111111111111:certificate/abc-123"
 	lsHTTPSRec := call(url.Values{
-		"Action":                                {"CreateListener"},
-		"LoadBalancerArn":                       {lbARN},
-		"Port":                                  {"443"},
-		"Protocol":                              {"HTTPS"},
-		"SslPolicy":                             {"ELBSecurityPolicy-TLS13-1-2-2021-06"},
-		"AlpnPolicy.PolicyName.member.1":        {"HTTP2Optional"},
-		"Certificates.member.1.CertificateArn":  {certARN},
-		"DefaultActions.member.1.Type":          {"fixed-response"},
+		"Action":                               {"CreateListener"},
+		"LoadBalancerArn":                      {lbARN},
+		"Port":                                 {"443"},
+		"Protocol":                             {"HTTPS"},
+		"SslPolicy":                            {"ELBSecurityPolicy-TLS13-1-2-2021-06"},
+		"AlpnPolicy.PolicyName.member.1":       {"HTTP2Optional"},
+		"Certificates.member.1.CertificateArn": {certARN},
+		"DefaultActions.member.1.Type":         {"fixed-response"},
 		"DefaultActions.member.1.FixedResponseConfig.StatusCode":  {"200"},
 		"DefaultActions.member.1.FixedResponseConfig.ContentType": {"application/json"},
 		"DefaultActions.member.1.FixedResponseConfig.MessageBody": {`{"tls":true}`},
@@ -386,21 +386,21 @@ func TestELBv2RichRulesActionsLambdaStickyCertsAndHealthThresholds(t *testing.T)
 
 	// Rule 10: http-request-method + http-header + query-string + source-ip -> lambda target.
 	call(url.Values{
-		"Action":                                                        {"CreateRule"},
-		"ListenerArn":                                                   {lsHTTPS},
-		"Priority":                                                      {"10"},
-		"Conditions.member.1.Field":                                     {"http-request-method"},
-		"Conditions.member.1.HttpRequestMethodConfig.Values.member.1":   {"POST"},
-		"Conditions.member.2.Field":                                     {"http-header"},
-		"Conditions.member.2.HttpHeaderConfig.HttpHeaderName":           {"X-Env"},
-		"Conditions.member.2.HttpHeaderConfig.Values.member.1":          {"canary"},
-		"Conditions.member.3.Field":                                     {"query-string"},
-		"Conditions.member.3.QueryStringConfig.Values.member.1.Key":     {"mode"},
-		"Conditions.member.3.QueryStringConfig.Values.member.1.Value":   {"fast"},
-		"Conditions.member.4.Field":                                     {"source-ip"},
-		"Conditions.member.4.SourceIpConfig.Values.member.1":            {"198.51.100.0/24"},
-		"Actions.member.1.Type":                                         {"forward"},
-		"Actions.member.1.TargetGroupArn":                               {tgLam},
+		"Action":                    {"CreateRule"},
+		"ListenerArn":               {lsHTTPS},
+		"Priority":                  {"10"},
+		"Conditions.member.1.Field": {"http-request-method"},
+		"Conditions.member.1.HttpRequestMethodConfig.Values.member.1": {"POST"},
+		"Conditions.member.2.Field":                                   {"http-header"},
+		"Conditions.member.2.HttpHeaderConfig.HttpHeaderName":         {"X-Env"},
+		"Conditions.member.2.HttpHeaderConfig.Values.member.1":        {"canary"},
+		"Conditions.member.3.Field":                                   {"query-string"},
+		"Conditions.member.3.QueryStringConfig.Values.member.1.Key":   {"mode"},
+		"Conditions.member.3.QueryStringConfig.Values.member.1.Value": {"fast"},
+		"Conditions.member.4.Field":                                   {"source-ip"},
+		"Conditions.member.4.SourceIpConfig.Values.member.1":          {"198.51.100.0/24"},
+		"Actions.member.1.Type":                                       {"forward"},
+		"Actions.member.1.TargetGroupArn":                             {tgLam},
 	})
 
 	// Non-matching source-ip falls through to fixed-response.
@@ -448,12 +448,12 @@ func TestELBv2RichRulesActionsLambdaStickyCertsAndHealthThresholds(t *testing.T)
 
 	// Rule 20: weighted multi-TG forward (weight 3 on tgA, weight 1 on tgB).
 	call(url.Values{
-		"Action":      {"CreateRule"},
-		"ListenerArn": {lsHTTPS},
-		"Priority":    {"20"},
-		"Conditions.member.1.Field":                                        {"path-pattern"},
-		"Conditions.member.1.PathPatternConfig.Values.member.1":            {"/weighted/*"},
-		"Actions.member.1.Type":                                            {"forward"},
+		"Action":                    {"CreateRule"},
+		"ListenerArn":               {lsHTTPS},
+		"Priority":                  {"20"},
+		"Conditions.member.1.Field": {"path-pattern"},
+		"Conditions.member.1.PathPatternConfig.Values.member.1":               {"/weighted/*"},
+		"Actions.member.1.Type":                                               {"forward"},
 		"Actions.member.1.ForwardConfig.TargetGroups.member.1.TargetGroupArn": {tgA},
 		"Actions.member.1.ForwardConfig.TargetGroups.member.1.Weight":         {"3"},
 		"Actions.member.1.ForwardConfig.TargetGroups.member.2.TargetGroupArn": {tgB},
@@ -731,12 +731,12 @@ func TestM18ReviewFixes(t *testing.T) {
 
 	lbARN := extractTag(call(url.Values{"Action": {"CreateLoadBalancer"}, "Name": {"rev"}, "Subnets.member.1": {"sub-1"}}).Body.String(), "LoadBalancerArn")
 	if r := call(url.Values{
-		"Action":                                           {"CreateListener"},
-		"LoadBalancerArn":                                  {lbARN},
-		"Port":                                             {"80"},
-		"Protocol":                                         {"HTTP"},
-		"DefaultActions.member.1.Type":                     {"redirect"},
-		"DefaultActions.member.1.RedirectConfig.Protocol":  {"javascript"},
+		"Action":                       {"CreateListener"},
+		"LoadBalancerArn":              {lbARN},
+		"Port":                         {"80"},
+		"Protocol":                     {"HTTP"},
+		"DefaultActions.member.1.Type": {"redirect"},
+		"DefaultActions.member.1.RedirectConfig.Protocol":   {"javascript"},
 		"DefaultActions.member.1.RedirectConfig.StatusCode": {"HTTP_301"},
 	}); r.Code != http.StatusBadRequest {
 		t.Fatalf("expected API CreateListener to reject javascript: redirect, got %d %s", r.Code, r.Body.String())
@@ -769,13 +769,13 @@ func TestM18ReviewFixes(t *testing.T) {
 	}
 	_ = svc.Store().Put(ctx, sid, acct, "us-east-1", "tg", tgARN, tgModel)
 	_ = call(url.Values{
-		"Action":                                                              {"CreateListener"},
-		"LoadBalancerArn":                                                     {lbARN},
-		"Port":                                                                {"80"},
-		"Protocol":                                                            {"HTTP"},
-		"DefaultActions.member.1.Type":                                        {"forward"},
+		"Action":                       {"CreateListener"},
+		"LoadBalancerArn":              {lbARN},
+		"Port":                         {"80"},
+		"Protocol":                     {"HTTP"},
+		"DefaultActions.member.1.Type": {"forward"},
 		"DefaultActions.member.1.ForwardConfig.TargetGroups.member.1.TargetGroupArn": {tgARN},
-		"DefaultActions.member.1.ForwardConfig.TargetGroups.member.1.Weight":  {"1"},
+		"DefaultActions.member.1.ForwardConfig.TargetGroups.member.1.Weight":         {"1"},
 	})
 	for i := 0; i < 4; i++ {
 		_ = svc.RouteRequest(ctx, sid, RouteReq{Host: "rev.alb.ingress.localhost", Port: 80, Protocol: "HTTP", Method: "GET", Path: "/"})

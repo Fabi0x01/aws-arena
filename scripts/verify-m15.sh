@@ -58,7 +58,7 @@ for s in sc:
     for t in s.get("cert_tracks", []):
         tracks[t] = tracks.get(t, 0) + 1
 print("Tracks:", dict(sorted(tracks.items())))
-for t in ["SAA-C03", "SOA-C02", "DVA-C02", "SAP-C02", "SCS-C02", "ANS-C01"]:
+for t in ["SAA-C03", "SOA-C03", "DVA-C03", "SAP-C03", "SCS-C03", "ANS-C01"]:
     assert tracks.get(t, 0) >= 20, f"track {t} has <20 scenarios ({tracks.get(t, 0)})"
 '
 
@@ -111,7 +111,7 @@ curl -fsS -X POST -H 'Content-Type: application/json' -d '{"card_id":"fc-saa-01"
 echo "[verify-m15] --- 4. Timed Exam Simulator (Anti-Cheat, Grading, 409 Dup Submit) ---"
 curl -fsS "$PORTAL/api/arena/exams/tracks" | python3 -c 'import json,sys; t=json.load(sys.stdin)["tracks"]; assert len(t)==6, len(t)'
 START=$(curl -fsS -X POST -H 'Content-Type: application/json' \
-  -d '{"track":"SCS-C02","mode":"timed","question_count":6,"time_limit_minutes":10}' \
+  -d '{"track":"SCS-C03","mode":"timed","question_count":6,"time_limit_minutes":10}' \
   "$PORTAL/api/arena/exams/start")
 EX_ID=$(python3 -c '
 import json, sys

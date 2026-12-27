@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -26,7 +27,12 @@ func TestB5CICDAndBatchEndToEnd(t *testing.T) {
 
 	st := NewStore(d)
 	cc := NewCodeCommitService(st, t.TempDir(), "http://127.0.0.1:4566")
-	cb := NewCodeBuildService(st, nil)
+	fakeCB := dockerctl.NewFakeClient()
+	fakeCB.WaitFn = func(_ context.Context, id string) (int, error) {
+		fakeCB.Logs[id] = "[Container] Phase BUILD SUCCEEDED\nbuild-ok\n"
+		return 0, nil
+	}
+	cb := NewCodeBuildService(st, fakeCB)
 	cd := NewCodeDeployService(st)
 	cp := NewCodePipelineService(st, cb, cd)
 	bt := NewBatchService(st, nil)
@@ -362,5 +368,77 @@ func TestCodePipelineArtifactStoreAndECRCFNECS(t *testing.T) {
 	}
 	if !strings.Contains(uploadedS3Path, "ext-pipe") {
 		t.Fatalf("expected artifact uploaded under pipeline path, got %q", uploadedS3Path)
+	}
+}
+
+func TestCodeBuildHardeningAndNoHostFallback(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "cb_sec.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	st := NewStore(d)
+	caller := &sts.CallerIdentity{SessionID: "s1", AccountID: "123456789012"}
+
+	// Nil docker client must fail closed without executing host shell commands.
+	cbNoDocker := NewCodeBuildService(st, nil)
+	rrCr := httptest.NewRecorder()
+	cbNoDocker.HandleAWS(rrCr, httptest.NewRequest(http.MethodPost, "/", nil), &gateway.ParsedRequest{
+		Service: "codebuild", Operation: "CreateProject", Region: "us-east-1",
+		RawBody: []byte(`{"name":"no-docker","source":{"type":"NO_SOURCE","buildspec":"version: 0.2\nphases:\n  build:\n    commands:\n      - echo should-not-run\n"}}`),
+	}, caller)
+	b, err := cbNoDocker.StartBuildSyncOrAsync(t.Context(), "s1", "123456789012", "us-east-1", "no-docker", "", true)
+	if err != nil {
+		t.Fatalf("StartBuildSyncOrAsync error: %v", err)
+	}
+	if b.BuildStatus != "FAILED" || !strings.Contains(b.LogOutput, "docker runtime unavailable") {
+		t.Fatalf("expected FAILED without docker runtime, got status=%s log=%q", b.BuildStatus, b.LogOutput)
+	}
+
+	// With docker client, verify hardening flags.
+	fake := dockerctl.NewFakeClient()
+	var captured dockerctl.ContainerSpec
+	fake.WaitFn = func(_ context.Context, id string) (int, error) {
+		if sp, ok := fake.Containers[id]; ok {
+			captured = sp
+		}
+		return 0, nil
+	}
+	cb := NewCodeBuildService(st, fake)
+	b2, err := cb.StartBuildSyncOrAsync(t.Context(), "s1", "123456789012", "us-east-1", "no-docker", "", true)
+	if err != nil {
+		t.Fatalf("StartBuildSyncOrAsync fake docker: %v", err)
+	}
+	if b2.BuildStatus != "SUCCEEDED" {
+		t.Fatalf("expected SUCCEEDED, got %s log=%q", b2.BuildStatus, b2.LogOutput)
+	}
+	if len(captured.CapDrop) != 1 || captured.CapDrop[0] != "ALL" || len(captured.SecurityOpt) == 0 || captured.PidsLimit <= 0 || captured.MemoryBytes <= 0 {
+		t.Fatalf("expected hardened CodeBuild spec, got %+v", captured)
+	}
+
+	// Symlink pointing outside workDir must be rejected by readSafeArtifactFile.
+	workDir := t.TempDir()
+	outsideDir := t.TempDir()
+	secretPath := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(secretPath, []byte("top-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	goodPath := filepath.Join(workDir, "dist.zip")
+	if err := os.WriteFile(goodPath, []byte("ok-artifact"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(workDir, "escape.txt")
+	if err := os.Symlink(secretPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	workDirReal, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := readSafeArtifactFile(workDirReal, linkPath); ok {
+		t.Fatal("expected symlink escaping workDir rejected")
+	}
+	if raw, rel, ok := readSafeArtifactFile(workDirReal, goodPath); !ok || string(raw) != "ok-artifact" || rel != "dist.zip" {
+		t.Fatalf("expected regular artifact allowed, got ok=%v raw=%q rel=%q", ok, string(raw), rel)
 	}
 }

@@ -181,10 +181,10 @@ func TestAccessPortalReflectsControlTowerAndSSOProfilesAndCredentials(t *testing
 			Status string `json:"status"`
 		} `json:"landing_zone"`
 		Accounts []struct {
-			ID                   string   `json:"id"`
-			Name                 string   `json:"name"`
-			OUPath               string   `json:"ou_path"`
-			ControlTowerGoverned bool     `json:"control_tower_governed"`
+			ID                   string `json:"id"`
+			Name                 string `json:"name"`
+			OUPath               string `json:"ou_path"`
+			ControlTowerGoverned bool   `json:"control_tower_governed"`
 			Profiles             []struct {
 				RoleName string `json:"role_name"`
 				RoleARN  string `json:"role_arn"`

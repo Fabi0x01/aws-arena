@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -367,7 +366,7 @@ func (s *CodeBuildService) StartBuildSyncOrAsync(ctx context.Context, sid, acct,
 	_ = s.store.Put(ctx, sid, acct, reg, kindCBBuild, id, b)
 
 	run := func() CBBuild {
-		runCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		runCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		s.mu.Lock()
 		s.cancels[id] = cancel
 		sink := s.logSink
@@ -461,11 +460,16 @@ func (s *CodeBuildService) StartBuildSyncOrAsync(ctx context.Context, sid, acct,
 								envList = append(envList, k+"="+v)
 							}
 							cid, rErr := s.docker.RunContainer(runCtx, dockerctl.ContainerSpec{
-								Name:       "aws-arena-cb-" + randID(6),
-								Image:      img,
-								Cmd:        []string{"sh", "-c", scriptB.String()},
-								Env:        envList,
-								Binds:      []string{workDir + ":/src"},
+								Name:        "aws-arena-cb-" + randID(6),
+								Image:       img,
+								Cmd:         []string{"sh", "-c", scriptB.String()},
+								Env:         envList,
+								Binds:       []string{workDir + ":/src"},
+								CapDrop:     []string{"ALL"},
+								SecurityOpt: []string{"no-new-privileges:true"},
+								PidsLimit:   256,
+								MemoryBytes: 512 << 20,
+								CPUs:        1.0,
 								Labels: map[string]string{
 									"aws-arena.session": sid,
 									"aws-arena.role":    "codebuild",
@@ -502,17 +506,11 @@ func (s *CodeBuildService) StartBuildSyncOrAsync(ctx context.Context, sid, acct,
 						}
 					}
 				} else {
+					status = "FAILED"
+					logBuf.WriteString("docker runtime unavailable for CodeBuild execution\n")
 					for _, ph := range phaseOrder {
-						pDef, exists := bs.Phases[ph]
-						if !exists || len(pDef.Commands) == 0 {
-							continue
-						}
-						phStatus := "SUCCEEDED"
-						script := strings.Join(pDef.Commands, "\n")
-						phStatus, logBuf = runLocalPhase(runCtx, workDir, bs.Env.Variables, script, logBuf)
-						phases = append(phases, map[string]any{"phaseType": strings.ToUpper(ph), "phaseStatus": phStatus})
-						if phStatus != "SUCCEEDED" {
-							status = "FAILED"
+						if pDef, exists := bs.Phases[ph]; exists && len(pDef.Commands) > 0 {
+							phases = append(phases, map[string]any{"phaseType": strings.ToUpper(ph), "phaseStatus": "FAILED"})
 							break
 						}
 					}
@@ -522,17 +520,20 @@ func (s *CodeBuildService) StartBuildSyncOrAsync(ctx context.Context, sid, acct,
 						if bucket, _ := proj.Artifacts["location"].(string); bucket != "" {
 							prefix, _ := proj.Artifacts["path"].(string)
 							caller := sc(sid)
+							workDirReal, wdErr := filepath.EvalSymlinks(workDir)
+							if wdErr != nil {
+								workDirReal = filepath.Clean(workDir)
+							}
 							for _, pat := range bs.Artifacts.Files {
 								if pat == "" || caller == nil {
 									continue
 								}
 								matches, _ := filepath.Glob(filepath.Join(workDir, pat))
 								for _, m := range matches {
-									raw, err := os.ReadFile(m)
-									if err != nil {
+									raw, rel, ok := readSafeArtifactFile(workDirReal, m)
+									if !ok {
 										continue
 									}
-									rel, _ := filepath.Rel(workDir, m)
 									key := strings.TrimPrefix(strings.Trim(prefix, "/")+"/"+filepath.ToSlash(rel), "/")
 									req := httptest.NewRequest(http.MethodPut, "/"+url.PathEscape(bucket)+"/"+key, bytes.NewReader(raw))
 									req = req.WithContext(runCtx)
@@ -570,22 +571,24 @@ func (s *CodeBuildService) StartBuildSyncOrAsync(ctx context.Context, sid, acct,
 	return b, nil
 }
 
-func runLocalPhase(ctx context.Context, workDir string, envVars map[string]string, script string, logBuf strings.Builder) (string, strings.Builder) {
-	cmd := exec.CommandContext(ctx, "sh", "-c", script)
-	cmd.Dir = filepath.Clean(workDir)
-	env := os.Environ()
-	for k, v := range envVars {
-		env = append(env, k+"="+v)
+// readSafeArtifactFile reads candidatePath only if it is a regular (non-symlink) file
+// whose resolved path remains strictly inside workDirReal.
+func readSafeArtifactFile(workDirReal, candidatePath string) ([]byte, string, bool) {
+	fi, err := os.Lstat(candidatePath)
+	if err != nil || !fi.Mode().IsRegular() {
+		return nil, "", false
 	}
-	cmd.Env = env
-	out, err := cmd.CombinedOutput()
-	logBuf.Write(out)
-	if len(out) > 0 && out[len(out)-1] != '\n' {
-		logBuf.WriteByte('\n')
-	}
+	realM, err := filepath.EvalSymlinks(candidatePath)
 	if err != nil {
-		logBuf.WriteString("phase failed: " + err.Error() + "\n")
-		return "FAILED", logBuf
+		return nil, "", false
 	}
-	return "SUCCEEDED", logBuf
+	rel, err := filepath.Rel(workDirReal, realM)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return nil, "", false
+	}
+	raw, err := os.ReadFile(realM)
+	if err != nil {
+		return nil, "", false
+	}
+	return raw, rel, true
 }

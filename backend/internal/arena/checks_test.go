@@ -44,14 +44,15 @@ func TestAPIHandlerSubstitutesRunnerVarsIntoCheckParams(t *testing.T) {
 	}}
 
 	h := NewAPIHandler(sm, scens, runner)
-	startReq := httptest.NewRequest(http.MethodPost, "/api/arena/sessions", strings.NewReader(`{"scenario_id":"scen-vars"}`))
+	startReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/arena/sessions", strings.NewReader(`{"scenario_id":"scen-vars"}`))
+	startReq.Header.Set("Content-Type", "application/json")
 	startRec := httptest.NewRecorder()
 	h.ServeHTTP(startRec, startReq)
 	if startRec.Code != http.StatusCreated {
 		t.Fatalf("expected 201 Created, got %d: %s", startRec.Code, startRec.Body.String())
 	}
 
-	chkReq := httptest.NewRequest(http.MethodPost, "/api/arena/sessions/current/check", nil)
+	chkReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/arena/sessions/current/check", nil)
 	chkRec := httptest.NewRecorder()
 	h.ServeHTTP(chkRec, chkReq)
 	if chkRec.Code != http.StatusOK {

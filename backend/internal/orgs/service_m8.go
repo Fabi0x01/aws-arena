@@ -14,12 +14,12 @@ type Tag struct {
 }
 
 type DelegatedAdministrator struct {
-	ID                string `json:"Id"`
-	Arn               string `json:"Arn"`
-	Name              string `json:"Name"`
-	Email             string `json:"Email"`
-	Status            string `json:"Status"`
-	ServicePrincipal  string `json:"ServicePrincipal,omitempty"`
+	ID                string  `json:"Id"`
+	Arn               string  `json:"Arn"`
+	Name              string  `json:"Name"`
+	Email             string  `json:"Email"`
+	Status            string  `json:"Status"`
+	ServicePrincipal  string  `json:"ServicePrincipal,omitempty"`
 	DelegationEnabled float64 `json:"DelegationEnabledDate,omitempty"`
 }
 

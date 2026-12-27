@@ -156,7 +156,7 @@ func TestVPCRouterUsesInternalNetworkAndBlocksInjection(t *testing.T) {
 
 	// Injectable NACL CIDR must be skipped in BuildNACLScript.
 	script := r.BuildNACLScript(ec2cp.NetworkAcl{
-		ID: "acl-x",
+		ID:      "acl-x",
 		Entries: []ec2cp.NACLEntry{{RuleNumber: 100, Protocol: "6", Action: "allow", CidrBlock: "0.0.0.0/0; touch /pwn", FromPort: 80, ToPort: 80}},
 	}, "10.60.1.0/24")
 	if strings.Contains(script, "touch /pwn") {

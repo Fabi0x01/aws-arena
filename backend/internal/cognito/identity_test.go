@@ -62,4 +62,29 @@ func TestCognitoIdentityMintsSTSCredentials(t *testing.T) {
 	if c["AccessKeyId"] != "ASIATEST1234567890" || c["SessionToken"] != "tok-arn:aws:iam::111111111111:role/AuthRole" {
 		t.Fatalf("unexpected STS creds: %+v", c)
 	}
+
+	// Empty login token rejected
+	if badCode, _ := call("GetCredentialsForIdentity", map[string]any{"IdentityId": id, "Logins": map[string]string{"cognito-idp.us-east-1.amazonaws.com/pool": "   "}}); badCode != 400 {
+		t.Fatalf("expected 400 for blank login token, got %d", badCode)
+	}
+
+	// Pool disallowing unauthenticated rejects empty Logins
+	_, strictPool := call("CreateIdentityPool", map[string]any{
+		"IdentityPoolName":               "strict-pool",
+		"AllowUnauthenticatedIdentities": false,
+		"CognitoIdentityProviders":       []map[string]any{{"ProviderName": "cognito-idp.us-east-1.amazonaws.com/strict"}},
+	})
+	strictPoolID := strictPool["IdentityPoolId"].(string)
+	call("SetIdentityPoolRoles", map[string]any{
+		"IdentityPoolId": strictPoolID,
+		"Roles":          map[string]string{"authenticated": "arn:aws:iam::111111111111:role/AuthRole"},
+	})
+	_, strictIDResp := call("GetId", map[string]any{"IdentityPoolId": strictPoolID, "Logins": map[string]string{"cognito-idp.us-east-1.amazonaws.com/strict": "jwt"}})
+	strictID := strictIDResp["IdentityId"].(string)
+	if badCode, _ := call("GetCredentialsForIdentity", map[string]any{"IdentityId": strictID}); badCode != 400 {
+		t.Fatalf("expected 400 for unauthenticated call on strict pool, got %d", badCode)
+	}
+	if badCode, _ := call("GetCredentialsForIdentity", map[string]any{"IdentityId": strictID, "Logins": map[string]string{"evil.example.com": "jwt"}}); badCode != 400 {
+		t.Fatalf("expected 400 for unconfigured login provider, got %d", badCode)
+	}
 }

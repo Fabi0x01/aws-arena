@@ -104,4 +104,38 @@ func TestSSOOIDCDeviceFlowAndRoleAssumer(t *testing.T) {
 	if after.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 after Logout, got %d %s", after.Code, after.Body.String())
 	}
+
+	// Missing bearer token fails closed (401)
+	if noTok := call("sso", "ListAccounts", "/assignment/accounts", "", ""); noTok.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for missing bearer on ListAccounts, got %d", noTok.Code)
+	}
+	if noTok := call("sso", "ListAccountRoles", "/assignment/roles", "", ""); noTok.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for missing bearer on ListAccountRoles, got %d", noTok.Code)
+	}
+	if noTok := call("sso", "GetRoleCredentials", "/federation/credentials", "", ""); noTok.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for missing bearer on GetRoleCredentials, got %d", noTok.Code)
+	}
+
+	// Valid token with failing or nil roleAssumer fails closed (403, no fake ASIA creds)
+	da2 := call("sso-oidc", "StartDeviceAuthorization", "/device_authorization", `{"clientId":"c1","startUrl":"https://sso.local"}`, "")
+	var da2Resp struct {
+		DeviceCode string `json:"deviceCode"`
+	}
+	_ = json.Unmarshal(da2.Body.Bytes(), &da2Resp)
+	tok2 := call("sso-oidc", "CreateToken", "/token", `{"clientId":"c1","deviceCode":"`+da2Resp.DeviceCode+`"}`, "")
+	var tok2Resp struct {
+		AccessToken string `json:"accessToken"`
+	}
+	_ = json.Unmarshal(tok2.Body.Bytes(), &tok2Resp)
+
+	svc.SetRoleAssumer(nil)
+	if denied := call("sso", "GetRoleCredentials", "/federation/credentials?account_id=222222222222&role_name=Admin", "", tok2Resp.AccessToken); denied.Code != http.StatusForbidden || strings.Contains(denied.Body.String(), "ASIA") {
+		t.Fatalf("expected 403 without fake creds when roleAssumer is nil, got %d %s", denied.Code, denied.Body.String())
+	}
+	svc.SetRoleAssumer(func(_ context.Context, _, _, _ string) (*sts.CallerIdentity, error) {
+		return nil, context.DeadlineExceeded
+	})
+	if denied := call("sso", "GetRoleCredentials", "/federation/credentials?account_id=222222222222&role_name=Admin", "", tok2Resp.AccessToken); denied.Code != http.StatusForbidden || strings.Contains(denied.Body.String(), "ASIA") {
+		t.Fatalf("expected 403 without fake creds when roleAssumer fails, got %d %s", denied.Code, denied.Body.String())
+	}
 }

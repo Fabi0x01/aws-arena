@@ -2,7 +2,7 @@ id: m16-ans-tgw-dual-spoke-routing
 title: Restore Bidirectional Spoke Routing Across Transit Gateway
 domain: Networking
 difficulty: hard
-cert_tracks: [ANS-C01, SAP-C02]
+cert_tracks: [ANS-C01, SAP-C03]
 estimated_minutes: 20
 summary: Add missing Transit Gateway spoke routes in both App VPC and Shared Services VPC route tables.
 regions: [us-east-1]

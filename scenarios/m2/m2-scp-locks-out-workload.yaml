@@ -2,7 +2,7 @@ id: m2-scp-locks-out-workload
 title: Service Control Policy Blocks Workload Account Writes
 domain: Governance
 difficulty: medium
-cert_tracks: [SAP-C02, SCS-C02]
+cert_tracks: [SAP-C03, SCS-C03]
 estimated_minutes: 15
 summary: Diagnose why an administrator role in a member account cannot write to S3 due to an OU-level Service Control Policy.
 regions:

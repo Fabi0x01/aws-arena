@@ -40,8 +40,8 @@ RUN set -eux; \
       esac; \
     fi; \
     case "$arch" in \
-      amd64) aws_arch="x86_64" ;; \
-      arm64) aws_arch="aarch64" ;; \
+      amd64) aws_arch="x86_64"; kubectl_sha="4f6a959dcc5b702135f8354cc7109b542a2933c46b808b248a214c1f69f817ea"; tf_sha="186e0145f5e5f2eb97cbd785bc78f21bae4ef15119349f6ad4fa535b83b10df8" ;; \
+      arm64) aws_arch="aarch64"; kubectl_sha="7381bea99c83c264100f324c2ca6e7e13738a73b8928477ac805991440a065cd"; tf_sha="f85868798834558239f6148834884008f2722548f84034c9b0f62934b2d73ebb" ;; \
       *) echo "Unsupported TARGETARCH: $arch" >&2; exit 1 ;; \
     esac; \
     curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-${aws_arch}.zip" -o /tmp/awscliv2.zip; \
@@ -49,8 +49,10 @@ RUN set -eux; \
     /tmp/aws/install --bin-dir /usr/local/bin --install-dir /usr/local/aws-cli; \
     rm -rf /tmp/aws /tmp/awscliv2.zip; \
     curl -fsSL "https://dl.k8s.io/release/v1.32.2/bin/linux/${arch}/kubectl" -o /usr/local/bin/kubectl; \
+    echo "${kubectl_sha}  /usr/local/bin/kubectl" | sha256sum -c -; \
     chmod 0755 /usr/local/bin/kubectl; \
     curl -fsSL "https://releases.hashicorp.com/terraform/1.9.8/terraform_1.9.8_linux_${arch}.zip" -o /tmp/terraform.zip; \
+    echo "${tf_sha}  /tmp/terraform.zip" | sha256sum -c -; \
     unzip -q /tmp/terraform.zip -d /usr/local/bin; \
     chmod 0755 /usr/local/bin/terraform; \
     rm -f /tmp/terraform.zip

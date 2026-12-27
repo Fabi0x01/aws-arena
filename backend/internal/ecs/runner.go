@@ -949,8 +949,8 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 			me.Image = td.ContainerDefinitions[0].Image
 		}
 		me.Labels = map[string]string{
-			"com.amazonaws.ecs.cluster":        cluster.ClusterArn,
-			"com.amazonaws.ecs.task-arn":       taskARN,
+			"com.amazonaws.ecs.cluster":                 cluster.ClusterArn,
+			"com.amazonaws.ecs.task-arn":                taskARN,
 			"com.amazonaws.ecs.task-definition-family":  td.Family,
 			"com.amazonaws.ecs.task-definition-version": fmt.Sprintf("%d", td.Revision),
 		}

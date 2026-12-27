@@ -2,7 +2,7 @@ id: m15-dva-lambda-alias-concurrency
 title: Publish Lambda Version, Prod Alias, and Reserved Concurrency
 domain: Serverless
 difficulty: medium
-cert_tracks: [DVA-C02]
+cert_tracks: [DVA-C03]
 estimated_minutes: 15
 summary: Stabilize checkout-fn deployments by publishing an immutable version, creating the prod alias, and setting reserved concurrency.
 regions: [us-east-1]

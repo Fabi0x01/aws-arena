@@ -2,7 +2,7 @@ id: m5-dva-apigw-lambda-permission
 title: Lambda Resource Policy Missing for API Gateway Invoke
 domain: Serverless
 difficulty: medium
-cert_tracks: [DVA-C02]
+cert_tracks: [DVA-C03]
 estimated_minutes: 15
 summary: Grant API Gateway permission to invoke the hello-api Lambda function via a resource-based policy.
 regions: [us-east-1]

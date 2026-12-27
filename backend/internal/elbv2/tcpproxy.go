@@ -113,12 +113,12 @@ func (m *TCPProxyManager) Attach(ctx context.Context, sid, acct, reg, kind, resI
 		}
 	}
 	cid, err := m.docker.RunContainer(ctx, dockerctl.ContainerSpec{
-		Name:    name,
-		Image:   m.image,
-		Network: fmt.Sprintf("aws-arena-%s-%s", sid, subnetID),
-		IP:      ip,
-		CapDrop: []string{"ALL"},
-		SecurityOpt: []string{"no-new-privileges"},
+		Name:         name,
+		Image:        m.image,
+		Network:      fmt.Sprintf("aws-arena-%s-%s", sid, subnetID),
+		IP:           ip,
+		CapDrop:      []string{"ALL"},
+		SecurityOpt:  []string{"no-new-privileges"},
 		PortBindings: pb,
 		Cmd: []string{
 			"socat",

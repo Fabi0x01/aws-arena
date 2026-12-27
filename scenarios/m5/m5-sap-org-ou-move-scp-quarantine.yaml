@@ -2,7 +2,7 @@ id: m5-sap-org-ou-move-scp-quarantine
 title: Quarantine Member Account Under Restricted OU
 domain: Governance
 difficulty: hard
-cert_tracks: [SAP-C02, SCS-C02]
+cert_tracks: [SAP-C03, SCS-C03]
 estimated_minutes: 20
 summary: Create a Quarantine OU, attach a Deny-all EC2 Launch SCP, and move the compromised workload account into Quarantine.
 regions: [us-east-1]

@@ -98,11 +98,15 @@ func TestRoute53ResolverCRUDAndForwardRecords(t *testing.T) {
 
 	// DNS Firewall BLOCK / ALLOW + Weighted RRSet selection
 	_, dlBody := call("CreateFirewallDomainList", `{"Name":"bad-domains"}`)
-	var dlRes struct{ FirewallDomainList FirewallDomainList `json:"FirewallDomainList"` }
+	var dlRes struct {
+		FirewallDomainList FirewallDomainList `json:"FirewallDomainList"`
+	}
 	_ = json.Unmarshal([]byte(dlBody), &dlRes)
 	call("UpdateFirewallDomains", `{"FirewallDomainListId":"`+dlRes.FirewallDomainList.Id+`","Operation":"ADD","Domains":["*.malware.test"]}`)
 	_, rgBody := call("CreateFirewallRuleGroup", `{"Name":"fg-1"}`)
-	var rgRes struct{ FirewallRuleGroup FirewallRuleGroup `json:"FirewallRuleGroup"` }
+	var rgRes struct {
+		FirewallRuleGroup FirewallRuleGroup `json:"FirewallRuleGroup"`
+	}
 	_ = json.Unmarshal([]byte(rgBody), &rgRes)
 	call("CreateFirewallRule", `{"FirewallRuleGroupId":"`+rgRes.FirewallRuleGroup.Id+`","FirewallDomainListId":"`+dlRes.FirewallDomainList.Id+`","Name":"block-bad","Priority":10,"Action":"BLOCK"}`)
 	call("AssociateFirewallRuleGroup", `{"FirewallRuleGroupId":"`+rgRes.FirewallRuleGroup.Id+`","VpcId":"vpc-1","Name":"assoc-fg","Priority":10}`)

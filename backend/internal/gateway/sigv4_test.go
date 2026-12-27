@@ -133,3 +133,48 @@ func TestPresignRequestV4RoundTripAndExpiry(t *testing.T) {
 		t.Fatalf("expected error for ASIA presign without sessionToken")
 	}
 }
+
+func TestVerifySigV4HeaderReplayAndSignedHeaders(t *testing.T) {
+	caller := &sts.CallerIdentity{
+		AccessKeyID:     "AKIAEXAMPLE",
+		SecretAccessKey: "SECRETEXAMPLE",
+	}
+	now := time.Now().UTC()
+
+	// Fresh request succeeds
+	reqOK := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4566/", strings.NewReader("hi"))
+	SignRequestV4(reqOK, []byte("hi"), caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "ec2", now)
+	if err := VerifySigV4(reqOK, []byte("hi"), caller); err != nil {
+		t.Fatalf("expected fresh header-signed request valid, got %v", err)
+	}
+
+	// Stale request (>15 min) rejected
+	reqOld := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4566/", strings.NewReader("hi"))
+	SignRequestV4(reqOld, []byte("hi"), caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "ec2", now.Add(-20*time.Minute))
+	if err := VerifySigV4(reqOld, []byte("hi"), caller); err == nil || !strings.Contains(err.Error(), "RequestTimeTooSkewed") {
+		t.Fatalf("expected RequestTimeTooSkewed for old request, got %v", err)
+	}
+
+	// Future request (>15 min) rejected
+	reqFut := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4566/", strings.NewReader("hi"))
+	SignRequestV4(reqFut, []byte("hi"), caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "ec2", now.Add(20*time.Minute))
+	if err := VerifySigV4(reqFut, []byte("hi"), caller); err == nil || !strings.Contains(err.Error(), "RequestTimeTooSkewed") {
+		t.Fatalf("expected RequestTimeTooSkewed for future request, got %v", err)
+	}
+
+	// Missing host in SignedHeaders rejected
+	reqNoHost := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4566/", strings.NewReader("hi"))
+	reqNoHost.Header.Set("X-Amz-Date", now.Format("20060102T150405Z"))
+	reqNoHost.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/"+now.Format("20060102")+"/us-east-1/ec2/aws4_request, SignedHeaders=x-amz-date, Signature=deadbeef")
+	if err := VerifySigV4(reqNoHost, []byte("hi"), caller); err == nil || !strings.Contains(err.Error(), "host") {
+		t.Fatalf("expected SignedHeaders host error, got %v", err)
+	}
+
+	// Missing x-amz-date in SignedHeaders rejected when X-Amz-Date header present
+	reqNoDate := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4566/", strings.NewReader("hi"))
+	reqNoDate.Header.Set("X-Amz-Date", now.Format("20060102T150405Z"))
+	reqNoDate.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/"+now.Format("20060102")+"/us-east-1/ec2/aws4_request, SignedHeaders=host, Signature=deadbeef")
+	if err := VerifySigV4(reqNoDate, []byte("hi"), caller); err == nil || !strings.Contains(err.Error(), "x-amz-date") {
+		t.Fatalf("expected SignedHeaders x-amz-date error, got %v", err)
+	}
+}

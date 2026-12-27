@@ -48,11 +48,11 @@ interface CertMeta {
 
 const CERT_METADATA: CertMeta[] = [
   { code: "SAA-C03", title: "Solutions Architect – Associate", level: "Associate", focus: "VPC networking, storage tiers, high availability, decoupling, and cost optimization." },
-  { code: "SOA-C02", title: "SysOps Administrator – Associate", level: "Associate", focus: "CloudWatch observability, SSM operations, CloudFormation, backups, and patching." },
-  { code: "DVA-C02", title: "Developer – Associate", level: "Associate", focus: "Lambda, API Gateway, DynamoDB, Step Functions, X-Ray, and CI/CD pipelines." },
-  { code: "SAP-C02", title: "Solutions Architect – Professional", level: "Professional", focus: "Multi-account Organizations, Control Tower, TGW, hybrid migration, and enterprise DR." },
-  { code: "SCS-C02", title: "Security – Specialty", level: "Specialty", focus: "IAM/SCP boundaries, KMS encryption, CloudTrail, GuardDuty, Config, and WAFv2." },
-  { code: "ANS-C01", title: "Advanced Networking – Specialty", level: "Specialty", focus: "Transit Gateway, peering, NACLs/SGs, PrivateLink, Route 53 DNS, and edge security." },
+  { code: "SOA-C03", title: "CloudOps Engineer – Associate", level: "Associate", focus: "CloudWatch observability, SSM operations, CloudFormation, backups, and patching." },
+  { code: "DVA-C03", title: "Developer – Associate", level: "Associate", focus: "Lambda, API Gateway, DynamoDB, Step Functions, X-Ray, and CI/CD pipelines." },
+  { code: "SAP-C03", title: "Solutions Architect – Professional", level: "Professional", focus: "Multi-account Organizations, Control Tower, TGW, hybrid migration, and enterprise DR." },
+  { code: "SCS-C03", title: "Security – Specialty", level: "Specialty", focus: "IAM/SCP boundaries, KMS encryption, CloudTrail, GuardDuty, Config, and WAFv2." },
+  { code: "ANS-C01", title: "Advanced Networking – Specialty (Retiring Dec 2026)", level: "Specialty", focus: "Transit Gateway, peering, NACLs/SGs, PrivateLink, Route 53 DNS, and edge security." },
 ];
 
 const CERT_TRACKS = ["All", ...CERT_METADATA.map((c) => c.code)];

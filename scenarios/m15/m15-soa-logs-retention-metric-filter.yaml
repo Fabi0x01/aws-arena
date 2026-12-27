@@ -2,7 +2,7 @@ id: m15-soa-logs-retention-metric-filter
 title: Set Log Retention and Add Error Metric Filter
 domain: Operations
 difficulty: medium
-cert_tracks: [SOA-C02, DVA-C02]
+cert_tracks: [SOA-C03, DVA-C03]
 estimated_minutes: 15
 summary: Enforce a 30-day retention policy on /aws/arena/orders and attach an ERROR metric filter.
 regions: [us-east-1]

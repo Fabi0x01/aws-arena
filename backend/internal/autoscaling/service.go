@@ -25,11 +25,11 @@ import (
 )
 
 const (
-	xmlNS                = "http://autoscaling.amazonaws.com/doc/2011-01-01/"
-	asgKind              = "asg"
-	maxASGCap            = 20
-	maxActivity          = 50
-	defaultHealInterval  = 5 * time.Second
+	xmlNS               = "http://autoscaling.amazonaws.com/doc/2011-01-01/"
+	asgKind             = "asg"
+	maxASGCap           = 20
+	maxActivity         = 50
+	defaultHealInterval = 5 * time.Second
 )
 
 type TargetTrackingMetricSpec struct {
@@ -133,14 +133,14 @@ type Service struct {
 	ec2Store *ec2cp.Store
 	tgReg    TargetRegistrar
 
-	mu           sync.Mutex
+	mu            sync.Mutex
 	cbMu          sync.RWMutex
 	onReconcile   func(sessionID string)
 	onStateChange func(sessionID, accountID, region, op string)
 	hc            TargetHealthChecker
-	gw           *gateway.Gateway
-	alarmHook    AlarmHook
-	healInterval time.Duration
+	gw            *gateway.Gateway
+	alarmHook     AlarmHook
+	healInterval  time.Duration
 
 	sessMu  sync.Mutex
 	stopped map[string]bool
@@ -739,19 +739,19 @@ func (s *Service) ensureTargetTrackingAlarm(ctx context.Context, sid, acct, reg 
 		}
 	}
 	form := url.Values{
-		"Action":                       {"PutMetricAlarm"},
-		"Version":                      {"2010-08-01"},
-		"AlarmName":                    {alarmName},
-		"Namespace":                    {namespace},
-		"MetricName":                   {metricName},
-		"Statistic":                    {stat},
-		"Period":                       {"60"},
-		"EvaluationPeriods":            {"3"},
-		"Threshold":                    {strconv.FormatFloat(tt.TargetValue, 'f', -1, 64)},
-		"ComparisonOperator":           {"GreaterThanThreshold"},
-		"Dimensions.member.1.Name":     {"AutoScalingGroupName"},
-		"Dimensions.member.1.Value":    {g.Name},
-		"AlarmActions.member.1":        {pol.PolicyARN},
+		"Action":                    {"PutMetricAlarm"},
+		"Version":                   {"2010-08-01"},
+		"AlarmName":                 {alarmName},
+		"Namespace":                 {namespace},
+		"MetricName":                {metricName},
+		"Statistic":                 {stat},
+		"Period":                    {"60"},
+		"EvaluationPeriods":         {"3"},
+		"Threshold":                 {strconv.FormatFloat(tt.TargetValue, 'f', -1, 64)},
+		"ComparisonOperator":        {"GreaterThanThreshold"},
+		"Dimensions.member.1.Name":  {"AutoScalingGroupName"},
+		"Dimensions.member.1.Value": {g.Name},
+		"AlarmActions.member.1":     {pol.PolicyARN},
 	}
 	body := []byte(form.Encode())
 	req, err := http.NewRequestWithContext(gateway.WithInternalCall(ctx), http.MethodPost, "/", bytes.NewReader(body))

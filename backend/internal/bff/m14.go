@@ -1191,14 +1191,14 @@ func decodeCodeCommitFileContent(b64 string) (string, bool) {
 func parseCFNDescribeStacksXML(raw string) ([]map[string]any, error) {
 	var parsed struct {
 		Stacks []struct {
-			StackId           string `xml:"StackId"`
-			StackName         string `xml:"StackName"`
-			StackStatus       string `xml:"StackStatus"`
-			StackStatusReason string `xml:"StackStatusReason"`
-			Description       string `xml:"Description"`
-			CreationTime      string `xml:"CreationTime"`
-			LastUpdatedTime   string `xml:"LastUpdatedTime"`
-			RoleARN           string `xml:"RoleARN"`
+			StackId           string   `xml:"StackId"`
+			StackName         string   `xml:"StackName"`
+			StackStatus       string   `xml:"StackStatus"`
+			StackStatusReason string   `xml:"StackStatusReason"`
+			Description       string   `xml:"Description"`
+			CreationTime      string   `xml:"CreationTime"`
+			LastUpdatedTime   string   `xml:"LastUpdatedTime"`
+			RoleARN           string   `xml:"RoleARN"`
 			Capabilities      []string `xml:"Capabilities>member"`
 			Parameters        []struct {
 				ParameterKey   string `xml:"ParameterKey"`

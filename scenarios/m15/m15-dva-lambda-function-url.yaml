@@ -2,7 +2,7 @@ id: m15-dva-lambda-function-url
 title: Expose Lambda Function URL with AWS_IAM Auth
 domain: Serverless
 difficulty: easy
-cert_tracks: [DVA-C02, SAA-C03]
+cert_tracks: [DVA-C03, SAA-C03]
 estimated_minutes: 10
 summary: Configure a direct Function URL secured with AWS_IAM on webhook-fn.
 regions: [us-east-1]
@@ -40,6 +40,6 @@ solution_steps:
     params: { FunctionName: webhook-fn, AuthType: AWS_IAM }
 checks:
   - id: url_ok
-    label: Lambda Function URL exists on webhook-fn
+    label: Lambda Function URL exists on webhook-fn with AWS_IAM auth
     type: aws_resource_assert
-    params: { kind: lambda_url, function_name: webhook-fn }
+    params: { kind: lambda_url, function_name: webhook-fn, auth_type: AWS_IAM }

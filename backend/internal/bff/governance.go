@@ -21,8 +21,8 @@ func (h *Handler) activeAccountID(r *http.Request, sess *arena.Session) string {
 }
 
 const (
-	maxOrgsOUs      = 200
-	maxOrgsOUDepth  = 10
+	maxOrgsOUs     = 200
+	maxOrgsOUDepth = 10
 )
 
 func (h *Handler) listOrgsOUsBFS(ctx context.Context, caller *sts.CallerIdentity, reg string, roots []orgs.Root) ([]orgs.OrganizationalUnit, map[string]string) {

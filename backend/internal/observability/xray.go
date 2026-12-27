@@ -172,14 +172,14 @@ func (s *XRayService) HandleAWS(w http.ResponseWriter, r *http.Request, p *gatew
 	case "GetServiceGraph":
 		segs, _ := ListTyped[XRaySegment](ctx, s.store, sid, acct, reg, kindXRaySegment)
 		type node struct {
-			name     string
-			origin   string
-			refID    int
-			total    int
-			faults   int
-			errors   int
-			sumDur   float64
-			edges    map[string]int
+			name   string
+			origin string
+			refID  int
+			total  int
+			faults int
+			errors int
+			sumDur float64
+			edges  map[string]int
 		}
 		nodes := map[string]*node{}
 		idToName := map[string]string{}

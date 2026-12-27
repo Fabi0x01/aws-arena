@@ -2,7 +2,7 @@ id: m15-soa-backup-vault-plan-selection
 title: Missing AWS Backup Selection Leaves Plan Unassigned
 domain: Operations
 difficulty: medium
-cert_tracks: [SOA-C02, SAA-C03]
+cert_tracks: [SOA-C03, SAA-C03]
 estimated_minutes: 15
 summary: Add a Backup Selection referencing the Backup service role so the daily plan protects tagged resources.
 regions: [us-east-1]

@@ -40,6 +40,9 @@ resource "aws_vpc" "main" {
 		{"heredoc_directive_fileexists", "output \"leak\" {\n  value = <<EOF\n%{ if fileexists(\"/etc/passwd\") }yes%{ endif }\nEOF\n}", "fileexists"},
 		{"heredoc_nested_braces_file", "output \"leak\" {\n  value = <<EOF\n${lookup({a = file(\"/etc/passwd\")}, \"a\", \"\")}\nEOF\n}", "file"},
 		{"heredoc_triple_dollar_file", "output \"leak\" {\n  value = <<EOF\n$$${file(\"/etc/passwd\")}\nEOF\n}", "file"},
+		{"s3_object_source", `resource "aws_s3_object" "obj" { bucket = "b" key = "k" source = "/etc/passwd" }`, "host-file"},
+		{"lambda_filename", `resource "aws_lambda_function" "fn" { function_name = "f" filename = "/tmp/x.zip" }`, "host-file"},
+		{"source_code_file", `resource "aws_lambda_function" "fn" { source_code_file = "/etc/shadow" }`, "source_code_file"},
 	}
 	for _, tc := range cases {
 		err := ValidateTerraformHCL(tc.hcl)

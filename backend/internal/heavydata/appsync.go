@@ -7,8 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -587,6 +591,10 @@ func (s *AppSyncService) ServeGraphQL(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"errors": []map[string]string{{"message": "HTTP datasource missing endpoint"}}})
 			return
 		}
+		if err := validateAppSyncHTTPEndpoint(ep); err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"errors": []map[string]string{{"message": "HTTP datasource blocked: " + err.Error()}}})
+			return
+		}
 		reqBody, _ := json.Marshal(map[string]any{"fieldName": field, "operation": opType, "arguments": args})
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ep, bytes.NewReader(reqBody))
 		if err != nil {
@@ -594,7 +602,16 @@ func (s *AppSyncService) ServeGraphQL(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
-		resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(httpReq)
+		client := &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 3 {
+					return fmt.Errorf("too many redirects")
+				}
+				return validateAppSyncHTTPEndpoint(req.URL.String())
+			},
+		}
+		resp, err := client.Do(httpReq)
 		if err != nil {
 			writeJSON(w, http.StatusOK, map[string]any{"errors": []map[string]string{{"message": err.Error()}}})
 			return
@@ -611,6 +628,105 @@ func (s *AppSyncService) ServeGraphQL(w http.ResponseWriter, r *http.Request) {
 	default:
 		finishResult(map[string]any{"dataSource": ds.Name, "arguments": args})
 	}
+}
+
+var arenaReservedPorts = map[string]bool{
+	"8080": true,
+	"8443": true,
+	"4566": true,
+	"4567": true,
+	"4568": true,
+	"4569": true,
+	"5000": true,
+	"1025": true,
+	"1883": true,
+}
+
+func isBlockedMetadataIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return true
+	}
+	for _, cidr := range []string{"169.254.0.0/16", "100.100.100.200/32", "fe80::/10", "fd00:ec2::254/128"} {
+		if p, err := netip.ParsePrefix(cidr); err == nil && p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPrivateIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return addr.IsPrivate()
+}
+
+func validateAppSyncHTTPEndpoint(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fmt.Errorf("invalid endpoint URL")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("only http/https schemes allowed")
+	}
+	if u.User != nil {
+		return fmt.Errorf("credentials in endpoint URL are not allowed")
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" {
+		return fmt.Errorf("endpoint URL missing host")
+	}
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	if strings.HasSuffix(host, ".ingress.localhost") {
+		return nil
+	}
+	if addr, pErr := netip.ParseAddr(host); pErr == nil {
+		if isBlockedMetadataIP(addr) {
+			return fmt.Errorf("link-local or metadata address %s is forbidden", addr)
+		}
+		if addr.IsLoopback() {
+			if arenaReservedPorts[port] {
+				return fmt.Errorf("loopback control-plane port %s is forbidden", port)
+			}
+			return nil
+		}
+		if os.Getenv("ARENA_APPSYNC_ALLOW_EXTERNAL_HTTP") != "1" {
+			return fmt.Errorf("external HTTP endpoints are disabled by default")
+		}
+		if isPrivateIP(addr) {
+			return fmt.Errorf("private network address %s is forbidden", addr)
+		}
+		return nil
+	}
+	if host == "localhost" {
+		if arenaReservedPorts[port] {
+			return fmt.Errorf("loopback control-plane port %s is forbidden", port)
+		}
+		return nil
+	}
+	if os.Getenv("ARENA_APPSYNC_ALLOW_EXTERNAL_HTTP") != "1" {
+		return fmt.Errorf("external HTTP endpoints are disabled by default")
+	}
+	ips, lErr := net.LookupIP(host)
+	if lErr != nil {
+		return fmt.Errorf("cannot resolve host %q", host)
+	}
+	for _, ip := range ips {
+		addr, ok := netip.AddrFromSlice(ip)
+		if !ok {
+			continue
+		}
+		if isBlockedMetadataIP(addr) || isPrivateIP(addr) || addr.IsLoopback() {
+			return fmt.Errorf("resolved address %s is forbidden for external HTTP endpoint", addr)
+		}
+	}
+	return nil
 }
 
 func isAppSyncJS(res AppSyncResolver) bool {

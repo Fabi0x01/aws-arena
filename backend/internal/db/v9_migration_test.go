@@ -51,8 +51,8 @@ func TestMigrateV8ToV9AddsExamAttemptVariantColumn(t *testing.T) {
 	if err := st.ReadDB().QueryRowContext(ctx, `PRAGMA user_version;`).Scan(&ver); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if ver != CurrentSchemaVersion || CurrentSchemaVersion != 9 {
-		t.Fatalf("expected user_version=9 (CurrentSchemaVersion=%d), got %d", CurrentSchemaVersion, ver)
+	if ver != CurrentSchemaVersion || ver < 9 {
+		t.Fatalf("expected user_version=%d (>=9), got %d", CurrentSchemaVersion, ver)
 	}
 
 	var variant int

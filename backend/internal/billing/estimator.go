@@ -175,7 +175,7 @@ func (e *Estimator) EstimateFiltered(ctx context.Context, sid, accountID, region
 					monthly := sizeGB * EBSMonthlyRatePerGB(vType)
 					items = append(items, LineItem{
 						Service: "EC2", AccountID: acct, Region: reg, ResourceID: id,
-						UsageType: reg + "-EBS:VolumeUsage." + vType,
+						UsageType:  reg + "-EBS:VolumeUsage." + vType,
 						CurrentUSD: monthly * frac, MonthlyUSD: monthly,
 						UsageQty: sizeGB, UsageUnit: "GB-Mo", Tags: tags,
 					})
@@ -186,14 +186,14 @@ func (e *Estimator) EstimateFiltered(ctx context.Context, sid, accountID, region
 					}
 					items = append(items, LineItem{
 						Service: "VPC", AccountID: acct, Region: reg, ResourceID: id,
-						UsageType: reg + "-NatGateway-Hours",
+						UsageType:  reg + "-NatGateway-Hours",
 						CurrentUSD: NATGatewayHourlyRate * hoursElapsed, MonthlyUSD: NATGatewayHourlyRate * hoursInMonth,
 						UsageQty: hoursElapsed, UsageUnit: "Hrs", Tags: tags,
 					})
 				case "eip":
 					items = append(items, LineItem{
 						Service: "VPC", AccountID: acct, Region: reg, ResourceID: id,
-						UsageType: reg + "-PublicIPv4:InUseAddress",
+						UsageType:  reg + "-PublicIPv4:InUseAddress",
 						CurrentUSD: EIPHourlyRate * hoursElapsed, MonthlyUSD: EIPHourlyRate * hoursInMonth,
 						UsageQty: hoursElapsed, UsageUnit: "Hrs", Tags: tags,
 					})
@@ -204,7 +204,7 @@ func (e *Estimator) EstimateFiltered(ctx context.Context, sid, accountID, region
 					}
 					items = append(items, LineItem{
 						Service: "VPC", AccountID: acct, Region: reg, ResourceID: id,
-						UsageType: reg + "-TransitGateway-Hours",
+						UsageType:  reg + "-TransitGateway-Hours",
 						CurrentUSD: TGWHourlyRate * hoursElapsed, MonthlyUSD: TGWHourlyRate * hoursInMonth,
 						UsageQty: hoursElapsed, UsageUnit: "Hrs", Tags: tags,
 					})
@@ -219,7 +219,7 @@ func (e *Estimator) EstimateFiltered(ctx context.Context, sid, accountID, region
 					}
 					items = append(items, LineItem{
 						Service: "VPC", AccountID: acct, Region: reg, ResourceID: id,
-						UsageType: reg + "-VpcEndpoint-Hours",
+						UsageType:  reg + "-VpcEndpoint-Hours",
 						CurrentUSD: VPCEHourlyRate * hoursElapsed, MonthlyUSD: VPCEHourlyRate * hoursInMonth,
 						UsageQty: hoursElapsed, UsageUnit: "Hrs", Tags: tags,
 					})

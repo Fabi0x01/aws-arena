@@ -272,9 +272,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			FirewallPolicyArn: req.FirewallPolicyArn,
 			SubnetMappings:    req.SubnetMappings,
 			FirewallStatus: map[string]any{
-				"Status":                  "READY",
+				"Status":                        "READY",
 				"ConfigurationSyncStateSummary": "IN_SYNC",
-				"SyncStates":              buildSyncStates(req.SubnetMappings),
+				"SyncStates":                    buildSyncStates(req.SubnetMappings),
 			},
 		}
 		_ = s.put(ctx, sid, acct, reg, kindFirewall, req.FirewallName, fw)
@@ -495,7 +495,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DescribeLoggingConfiguration":
-		var req struct{ FirewallName string `json:"FirewallName"` }
+		var req struct {
+			FirewallName string `json:"FirewallName"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var lc map[string]any
 		s.get(ctx, sid, acct, reg, kindLogging, req.FirewallName, &lc)

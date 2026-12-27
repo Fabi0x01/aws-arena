@@ -2,7 +2,7 @@ id: m5-dva-kinesis-stream-iam
 title: Kinesis Clickstream Producer IAM Access Denied
 domain: Serverless
 difficulty: medium
-cert_tracks: [DVA-C02]
+cert_tracks: [DVA-C03]
 estimated_minutes: 15
 summary: Create the clickstream Kinesis data stream and grant ClickProducerRole kinesis:PutRecord permissions.
 regions: [us-east-1]

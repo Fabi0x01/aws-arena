@@ -2,7 +2,7 @@ id: m15-ans-tgw-vpc-return-route
 title: Missing Return Route in Spoke VPC for Transit Gateway Traffic
 domain: Networking
 difficulty: hard
-cert_tracks: [ANS-C01, SAP-C02]
+cert_tracks: [ANS-C01, SAP-C03]
 estimated_minutes: 20
 summary: Restore bidirectional routing between two Transit Gateway spoke VPCs by adding the missing return route in VPC B.
 regions: [us-east-1]

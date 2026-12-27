@@ -15,18 +15,18 @@ import (
 )
 
 const (
-	assocKind      = "waf_assoc"
-	regexSetKind   = "waf_regex_set"
-	ruleGroupKind  = "waf_rule_group"
+	assocKind     = "waf_assoc"
+	regexSetKind  = "waf_regex_set"
+	ruleGroupKind = "waf_rule_group"
 )
 
 type RegexPatternSet struct {
-	ARN                         string   `json:"ARN"`
-	Name                        string   `json:"Name"`
-	ID                          string   `json:"Id"`
-	Scope                       string   `json:"Scope"`
-	Description                 string   `json:"Description,omitempty"`
-	RegularExpressionList       []struct {
+	ARN                   string `json:"ARN"`
+	Name                  string `json:"Name"`
+	ID                    string `json:"Id"`
+	Scope                 string `json:"Scope"`
+	Description           string `json:"Description,omitempty"`
+	RegularExpressionList []struct {
 		RegexString string `json:"RegexString"`
 	} `json:"RegularExpressionList"`
 	AccountID string `json:"-"`
@@ -270,8 +270,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 
 	case "GetSampledRequests":
 		var req struct {
-			WebAclArn  string `json:"WebAclArn"`
-			MaxItems   int    `json:"MaxItems"`
+			WebAclArn string `json:"WebAclArn"`
+			MaxItems  int    `json:"MaxItems"`
 		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		list := s.getSampledRequests(sid, req.WebAclArn, req.MaxItems)

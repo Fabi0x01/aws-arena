@@ -78,11 +78,11 @@ func TestB2SNSBridgeLambdaHTTPAndFilterPolicy(t *testing.T) {
 
 	// Publish non-matching env=dev -> HTTP gets it (no filter), Lambda does NOT.
 	pubDev := url.Values{
-		"Action":                                     {"Publish"},
-		"TopicArn":                                   {topicARN},
-		"Message":                                    {`{"order":"1"}`},
-		"MessageAttributes.entry.1.Name":             {"env"},
-		"MessageAttributes.entry.1.Value.DataType":   {"String"},
+		"Action":                         {"Publish"},
+		"TopicArn":                       {topicARN},
+		"Message":                        {`{"order":"1"}`},
+		"MessageAttributes.entry.1.Name": {"env"},
+		"MessageAttributes.entry.1.Value.DataType":    {"String"},
 		"MessageAttributes.entry.1.Value.StringValue": {"dev"},
 	}
 	mgr.HandlePostResponse(gateway.PostResponseEvent{
@@ -94,11 +94,11 @@ func TestB2SNSBridgeLambdaHTTPAndFilterPolicy(t *testing.T) {
 
 	// Publish matching env=prod -> BOTH get it.
 	pubProd := url.Values{
-		"Action":                                     {"Publish"},
-		"TopicArn":                                   {topicARN},
-		"Message":                                    {`{"order":"2"}`},
-		"MessageAttributes.entry.1.Name":             {"env"},
-		"MessageAttributes.entry.1.Value.DataType":   {"String"},
+		"Action":                         {"Publish"},
+		"TopicArn":                       {topicARN},
+		"Message":                        {`{"order":"2"}`},
+		"MessageAttributes.entry.1.Name": {"env"},
+		"MessageAttributes.entry.1.Value.DataType":    {"String"},
 		"MessageAttributes.entry.1.Value.StringValue": {"prod"},
 	}
 	mgr.HandlePostResponse(gateway.PostResponseEvent{

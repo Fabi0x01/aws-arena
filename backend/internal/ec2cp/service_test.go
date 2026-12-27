@@ -104,12 +104,12 @@ func TestVPCSubnetRouteTableSGAndNACLCRUD(t *testing.T) {
 	}
 
 	authRec := callEC2(t, svc, caller, url.Values{
-		"Action":                                     {"AuthorizeSecurityGroupIngress"},
-		"GroupId":                                    {sgID},
-		"IpPermissions.1.IpProtocol":                 {"tcp"},
-		"IpPermissions.1.FromPort":                   {"80"},
-		"IpPermissions.1.ToPort":                     {"80"},
-		"IpPermissions.1.IpRanges.1.CidrIp":          {"0.0.0.0/0"},
+		"Action":                            {"AuthorizeSecurityGroupIngress"},
+		"GroupId":                           {sgID},
+		"IpPermissions.1.IpProtocol":        {"tcp"},
+		"IpPermissions.1.FromPort":          {"80"},
+		"IpPermissions.1.ToPort":            {"80"},
+		"IpPermissions.1.IpRanges.1.CidrIp": {"0.0.0.0/0"},
 	})
 	if authRec.Code != http.StatusOK {
 		t.Fatalf("AuthorizeSecurityGroupIngress failed: %d %s", authRec.Code, authRec.Body.String())
@@ -207,6 +207,29 @@ func TestAuthorizeSecurityGroupIngressFlatCLIParams(t *testing.T) {
 	}
 	if len(sg.Ingress) != 1 || sg.Ingress[0].Protocol != "tcp" || sg.Ingress[0].FromPort != 80 || sg.Ingress[0].ToPort != 80 || sg.Ingress[0].CidrIP != "0.0.0.0/0" {
 		t.Fatalf("expected flat ingress rule tcp/80 0.0.0.0/0, got %+v", sg.Ingress)
+	}
+}
+
+func TestDefaultSecurityGroupSelfReferencingIngress(t *testing.T) {
+	svc, store, _, _, caller := newTestEC2(t, nil)
+	vpcRec := callEC2(t, svc, caller, url.Values{"Action": {"CreateVpc"}, "CidrBlock": {"10.55.0.0/16"}})
+	vpcID := extractXMLTag(vpcRec.Body.String(), "vpcId")
+	sgs, err := ListTypedByAccount[SecurityGroup](context.Background(), store, caller.SessionID, caller.AccountID, "sg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var def *SecurityGroup
+	for i := range sgs {
+		if sgs[i].VpcID == vpcID && sgs[i].Name == "default" {
+			def = &sgs[i]
+			break
+		}
+	}
+	if def == nil {
+		t.Fatal("default security group not created with VPC")
+	}
+	if len(def.Ingress) != 1 || def.Ingress[0].Protocol != "-1" || def.Ingress[0].SourceSecurityGroupID != def.ID {
+		t.Fatalf("expected self-referencing all-traffic ingress on default SG %s, got %+v", def.ID, def.Ingress)
 	}
 }
 
@@ -452,11 +475,11 @@ func TestEC2TerraformCompatAndFilters(t *testing.T) {
 	svc, _, _, _, caller := newTestEC2(t, nil)
 
 	vpc1 := extractXMLTag(callEC2(t, svc, caller, url.Values{
-		"Action":                               {"CreateVpc"},
-		"CidrBlock":                            {"10.50.0.0/16"},
-		"TagSpecification.1.ResourceType":      {"vpc"},
-		"TagSpecification.1.Tag.1.Key":         {"Env"},
-		"TagSpecification.1.Tag.1.Value":       {"prod"},
+		"Action":                          {"CreateVpc"},
+		"CidrBlock":                       {"10.50.0.0/16"},
+		"TagSpecification.1.ResourceType": {"vpc"},
+		"TagSpecification.1.Tag.1.Key":    {"Env"},
+		"TagSpecification.1.Tag.1.Value":  {"prod"},
 	}).Body.String(), "vpcId")
 	vpc2 := extractXMLTag(callEC2(t, svc, caller, url.Values{
 		"Action":    {"CreateVpc"},

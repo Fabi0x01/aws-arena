@@ -2,7 +2,7 @@ id: m15-soa-cloudformation-changeset-execute
 title: Execute Pending CloudFormation Change Set Safely
 domain: Operations
 difficulty: medium
-cert_tracks: [SOA-C02, SAP-C02]
+cert_tracks: [SOA-C03, SAP-C03]
 estimated_minutes: 15
 summary: Review and execute the pending CloudFormation Change Set on app-baseline-stack to add the audit bucket.
 regions: [us-east-1]

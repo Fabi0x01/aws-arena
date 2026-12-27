@@ -158,15 +158,17 @@ services:
 	ps := NewProgressStore(d)
 	h := NewAPIHandlerWithOptions(sm, []ScenarioEnvelope{{
 		ID: "curated-1", Title: "Curated", Domain: "Networking", Difficulty: "easy", Briefing: "b",
-		SetupSteps: []ActionStep{{ID: "s", Type: "aws.call", Service: "ec2", Action: "CreateVpc"}},
+		SetupSteps:    []ActionStep{{ID: "s", Type: "aws.call", Service: "ec2", Action: "CreateVpc"}},
 		SolutionSteps: []ActionStep{{ID: "f", Type: "aws.call", Service: "ec2", Action: "AuthorizeSecurityGroupIngress"}},
-		Checks: []CheckSpec{{ID: "c", Label: "c", Type: "aws_resource_assert"}},
+		Checks:        []CheckSpec{{ID: "c", Label: "c", Type: "aws_resource_assert"}},
 	}}, nil, APIOptions{Registry: reg, CustomStore: cs, Progress: ps})
 
 	// Save custom scenario via API.
 	saveBody, _ := json.Marshal(map[string]any{"yaml_text": stripYAMLCodeFences(validYAML), "source": "ai-studio"})
 	rrSave := httptest.NewRecorder()
-	h.ServeHTTP(rrSave, httptest.NewRequest(http.MethodPost, "/api/arena/studio/scenarios", bytes.NewReader(saveBody)))
+	saveReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/arena/studio/scenarios", bytes.NewReader(saveBody))
+	saveReq.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(rrSave, saveReq)
 	if rrSave.Code != http.StatusCreated {
 		t.Fatalf("save custom scenario expected 201, got %d: %s", rrSave.Code, rrSave.Body.String())
 	}
@@ -174,12 +176,14 @@ services:
 	// Cannot overwrite or delete curated scenario.
 	curBody, _ := json.Marshal(map[string]any{"yaml_text": strings.ReplaceAll(stripYAMLCodeFences(validYAML), "ai-fixed", "curated-1")})
 	rrCur := httptest.NewRecorder()
-	h.ServeHTTP(rrCur, httptest.NewRequest(http.MethodPost, "/api/arena/studio/scenarios", bytes.NewReader(curBody)))
+	curReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/arena/studio/scenarios", bytes.NewReader(curBody))
+	curReq.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(rrCur, curReq)
 	if rrCur.Code != http.StatusConflict {
 		t.Fatalf("expected 409 overwriting curated scenario, got %d", rrCur.Code)
 	}
 	rrDelCur := httptest.NewRecorder()
-	h.ServeHTTP(rrDelCur, httptest.NewRequest(http.MethodDelete, "/api/arena/studio/scenarios/curated-1", nil))
+	h.ServeHTTP(rrDelCur, httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:8080/api/arena/studio/scenarios/curated-1", nil))
 	if rrDelCur.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 deleting curated scenario, got %d", rrDelCur.Code)
 	}
@@ -187,14 +191,14 @@ services:
 	// Record progress and verify GET /api/arena/scenarios includes custom + solved_ids.
 	_ = ps.RecordCheck(context.Background(), "s1", "curated-1", []CheckResult{{ID: "c", Status: "PASS"}}, true)
 	rrList := httptest.NewRecorder()
-	h.ServeHTTP(rrList, httptest.NewRequest(http.MethodGet, "/api/arena/scenarios", nil))
+	h.ServeHTTP(rrList, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/arena/scenarios", nil))
 	if !strings.Contains(rrList.Body.String(), `"ai-fixed"`) || !strings.Contains(rrList.Body.String(), `"solved_ids":["curated-1"]`) {
 		t.Fatalf("unexpected scenarios list: %s", rrList.Body.String())
 	}
 
 	// Delete custom scenario succeeds.
 	rrDel := httptest.NewRecorder()
-	h.ServeHTTP(rrDel, httptest.NewRequest(http.MethodDelete, "/api/arena/studio/scenarios/ai-fixed", nil))
+	h.ServeHTTP(rrDel, httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:8080/api/arena/studio/scenarios/ai-fixed", nil))
 	if rrDel.Code != http.StatusOK {
 		t.Fatalf("expected 200 deleting custom scenario, got %d %s", rrDel.Code, rrDel.Body.String())
 	}

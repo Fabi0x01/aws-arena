@@ -193,16 +193,16 @@ func TestM17ConditionOperatorsAndABAC(t *testing.T) {
 				Action:   StringOrSlice{"s3:GetObject"},
 				Resource: StringOrSlice{"arn:aws:s3:::team-bucket/*"},
 				Condition: map[string]map[string]any{
-					"StringEqualsIgnoreCase": {"s3:prefix": "DOCS"},
-					"StringNotLike":          {"aws:username": "guest*"},
-					"ArnEquals":              {"aws:PrincipalArn": "arn:aws:iam::111111111111:user/Alice"},
-					"ArnNotEquals":           {"aws:PrincipalArn": "arn:aws:iam::111111111111:user/Mallory"},
-					"ArnNotLike":             {"aws:PrincipalArn": "arn:aws:iam::999999999999:*"},
-					"NotIpAddress":           {"aws:SourceIp": "198.51.100.0/24"},
-					"NumericLessThanEquals":  {"s3:max-keys": "100"},
-					"DateGreaterThan":        {"aws:CurrentTime": past},
-					"DateLessThan":           {"aws:CurrentTime": future},
-					"StringEqualsIfExists":   {"aws:MissingKey": "anything"},
+					"StringEqualsIgnoreCase":    {"s3:prefix": "DOCS"},
+					"StringNotLike":             {"aws:username": "guest*"},
+					"ArnEquals":                 {"aws:PrincipalArn": "arn:aws:iam::111111111111:user/Alice"},
+					"ArnNotEquals":              {"aws:PrincipalArn": "arn:aws:iam::111111111111:user/Mallory"},
+					"ArnNotLike":                {"aws:PrincipalArn": "arn:aws:iam::999999999999:*"},
+					"NotIpAddress":              {"aws:SourceIp": "198.51.100.0/24"},
+					"NumericLessThanEquals":     {"s3:max-keys": "100"},
+					"DateGreaterThan":           {"aws:CurrentTime": past},
+					"DateLessThan":              {"aws:CurrentTime": future},
+					"StringEqualsIfExists":      {"aws:MissingKey": "anything"},
 					"ForAllValues:StringEquals": {"aws:TagKeys": []string{"Env", "Owner"}},
 					"ForAnyValue:StringEquals":  {"aws:RequestedRegion": []string{"eu-west-1", "us-east-1"}},
 				},
@@ -343,7 +343,7 @@ func TestM17VPCEPolicySkippedWhenNotViaVPCE(t *testing.T) {
 		Version: "2012-10-17", Statement: []Statement{{Effect: "Allow", Action: StringOrSlice{"s3:*"}, Resource: StringOrSlice{"*"}}},
 	})
 	_ = store.SetResourcePolicy(ctx, sid, "arn:aws:ec2:us-east-1:111111111111:vpc-endpoint/vpce-deny", PolicyDoc{
-		Version: "2012-10-17",
+		Version:   "2012-10-17",
 		Statement: []Statement{{Effect: "Deny", Principal: "*", Action: StringOrSlice{"s3:*"}, Resource: StringOrSlice{"*"}}},
 	})
 	eval.Invalidate(sid)

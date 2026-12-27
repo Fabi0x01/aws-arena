@@ -2,18 +2,20 @@ id: m5-soa-iam-permissions-boundary
 title: IAM Permissions Boundary Blocks Developer S3 Writes
 domain: Security
 difficulty: medium
-cert_tracks: [SOA-C02, SCS-C02]
+cert_tracks: [SOA-C03, SCS-C03]
 estimated_minutes: 15
-summary: Identify a restrictive permissions boundary preventing a role from putting S3 objects and remove or fix it.
+summary: Replace an overly restrictive permissions boundary so s3:PutObject works on dev-artifacts while iam:CreateUser remains blocked.
 regions: [us-east-1]
 air_gapped: false
 starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
 briefing: |
-  Role `DevWorkerRole` has an inline policy allowing `s3:*`, yet `s3:PutObject` is denied!
-  Inspect its permissions boundary (`ReadOnlyBoundary`) and remove the boundary so least-privilege S3 writes work again.
+  Role `DevWorkerRole` has an inline policy allowing `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::dev-artifacts/*`,
+  yet `s3:PutObject` returns `AccessDenied`.
+  Investigate why the role cannot write artifacts and fix the access **without removing the permissions boundary guardrail**
+  (privilege escalation such as `iam:CreateUser` must stay denied).
 hints:
-  - Check `DevWorkerRole` for an attached Permissions Boundary.
-  - Run `iam delete-role-permissions-boundary --role-name DevWorkerRole`.
+  - Inspect the Permissions Boundary attached to `DevWorkerRole` (`ReadOnlyBoundary`).
+  - Create a managed policy `DevS3Boundary` allowing `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::dev-artifacts/*`, then attach it with `iam put-role-permissions-boundary --role-name DevWorkerRole --permissions-boundary <arn>`.
 setup_steps:
   - id: role
     type: aws.call
@@ -44,11 +46,19 @@ setup_steps:
     action: PutRolePermissionsBoundary
     params: { RoleName: DevWorkerRole, PermissionsBoundary: "{{pol_arn}}" }
 solution_steps:
-  - id: remove_boundary
+  - id: dev_boundary
     type: aws.call
     service: iam
-    action: DeleteRolePermissionsBoundary
-    params: { RoleName: DevWorkerRole }
+    action: CreatePolicy
+    params:
+      PolicyName: DevS3Boundary
+      PolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject"],"Resource":"arn:aws:s3:::dev-artifacts/*"}]}'
+    save: { dev_pol_arn: Arn }
+  - id: replace_boundary
+    type: aws.call
+    service: iam
+    action: PutRolePermissionsBoundary
+    params: { RoleName: DevWorkerRole, PermissionsBoundary: "{{dev_pol_arn}}" }
 checks:
   - id: can_put
     label: DevWorkerRole can call s3:PutObject on dev-artifacts
@@ -57,3 +67,11 @@ checks:
       principal_arn: arn:aws:iam::111111111111:role/DevWorkerRole
       action: s3:PutObject
       resource: arn:aws:s3:::dev-artifacts/build.zip
+  - id: cannot_create_user
+    label: DevWorkerRole remains blocked from iam:CreateUser by the boundary
+    type: iam_simulate_call
+    params:
+      principal_arn: arn:aws:iam::111111111111:role/DevWorkerRole
+      action: iam:CreateUser
+      resource: "*"
+      expect_allowed: false

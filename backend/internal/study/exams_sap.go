@@ -1,21 +1,21 @@
 package study
 
 var extraSAPQuestions = []ExamQuestion{
-	// --- SAP-C02 Variant 2: Production Architecture & Operations (12) ---
+	// --- SAP-C03 Variant 2: Production Architecture & Operations (12) ---
 	{
-		ID: "eq-sap-13", Track: "SAP-C02", Variant: 2, Domain: "Governance",
+		ID: "eq-sap-13", Track: "SAP-C03", Variant: 2, Domain: "Governance",
 		Stem: "A global enterprise manages 80 AWS accounts under AWS Organizations. Security engineers need employees to sign in once via their corporate IdP (Okta/Entra ID) and assume least-privilege roles across accounts without creating IAM users. What is the recommended solution?",
 		Options: []string{
 			"Enable AWS IAM Identity Center (SSO) federated to the external IdP via SAML 2.0/SCIM and assign Permission Sets to groups across accounts.",
 			"Create duplicate IAM users with static passwords in all 80 accounts.",
 			"Share one root access key across the engineering department.",
-			"Store shared passwords inside a single public S3 object.",
+			"Use a single IAM user with long-lived access keys shared across member accounts.",
 		},
 		CorrectIndex: 0,
 		Explanation:  "IAM Identity Center centralizes workforce SSO, SCIM provisioning, and multi-account Permission Sets with short-lived STS credentials.",
 	},
 	{
-		ID: "eq-sap-14", Track: "SAP-C02", Variant: 2, Domain: "Governance",
+		ID: "eq-sap-14", Track: "SAP-C03", Variant: 2, Domain: "Governance",
 		Stem: "A shared Transit Gateway and Route 53 Resolver rules are owned by a Network account and must be consumed by 40 spoke accounts without recreating them in each account. Which AWS service shares supported resources cleanly across Organizations?",
 		Options: []string{
 			"AWS Resource Access Manager (AWS RAM).",
@@ -27,7 +27,7 @@ var extraSAPQuestions = []ExamQuestion{
 		Explanation:  "AWS RAM shares Transit Gateways, subnets, Route 53 Resolver rules, and KMS/License Manager configs safely across Organizations.",
 	},
 	{
-		ID: "eq-sap-15", Track: "SAP-C02", Variant: 2, Domain: "Migration",
+		ID: "eq-sap-15", Track: "SAP-C03", Variant: 2, Domain: "Migration",
 		Stem: "An organization is migrating 60 legacy VMware virtual machines to AWS with near-zero cutover downtime and automated continuous block-level replication. Which AWS migration service fits best?",
 		Options: []string{
 			"AWS Application Migration Service (MGN).",
@@ -39,7 +39,7 @@ var extraSAPQuestions = []ExamQuestion{
 		Explanation:  "AWS MGN replicates source disks continuously into staging EBS volumes and launches EC2 instances cleanly during non-disruptive tests and cutover.",
 	},
 	{
-		ID: "eq-sap-16", Track: "SAP-C02", Variant: 2, Domain: "Networking",
+		ID: "eq-sap-16", Track: "SAP-C03", Variant: 2, Domain: "Networking",
 		Stem: "A multi-account landing zone has 12 spoke VPCs that must inspect all outbound internet traffic through a centralized firewall fleet inside an Inspection VPC before egressing to the internet. How do you enforce centralized egress with AWS Transit Gateway?",
 		Options: []string{
 			"Attach spoke VPCs and the Inspection VPC to TGW, route spoke 0.0.0.0/0 to TGW, point the spoke TGW route table 0.0.0.0/0 to the Inspection VPC attachment, enable Appliance Mode on the Inspection attachment, and route return traffic back through TGW.",
@@ -47,25 +47,25 @@ var extraSAPQuestions = []ExamQuestion{
 			"Replace Transit Gateway with 66 VPC peering connections and no inspection.",
 			"Enable S3 static website hosting on the Inspection VPC.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Appliance Mode preserves AZ affinity across stateful inspection appliances while centralizing egress through the Inspection VPC.",
+		CorrectIndex:      0,
+		Explanation:       "Appliance Mode preserves AZ affinity across stateful inspection appliances while centralizing egress through the Inspection VPC.",
 		RelatedScenarioID: "m16-ans-tgw-dual-spoke-routing",
 	},
 	{
-		ID: "eq-sap-17", Track: "SAP-C02", Variant: 2, Domain: "Governance",
+		ID: "eq-sap-17", Track: "SAP-C03", Variant: 2, Domain: "Governance",
 		Stem: "An enterprise must prevent developers from deleting S3 audit buckets in the PaymentsProd account even if they hold AdministratorAccess locally. Which control survives local IAM admin changes?",
 		Options: []string{
 			"An Organizations Service Control Policy (SCP) denying s3:DeleteBucket attached to the Workloads OU containing PaymentsProd.",
-			"A comment line inside the Terraform README.",
+			"A tag applied to the S3 bucket without an IAM evaluation rule.",
 			"An IAM inline Deny added to a non-admin developer user only.",
 			"An S3 CORS configuration header.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "SCPs set the maximum effective permissions ceiling across every IAM principal in member accounts, including local admins.",
+		CorrectIndex:      0,
+		Explanation:       "SCPs set the maximum effective permissions ceiling across every IAM principal in member accounts, including local admins.",
 		RelatedScenarioID: "m16-sap-org-scp-audit-protect",
 	},
 	{
-		ID: "eq-sap-18", Track: "SAP-C02", Variant: 2, Domain: "Resilience",
+		ID: "eq-sap-18", Track: "SAP-C03", Variant: 2, Domain: "Resilience",
 		Stem: "A regulated banking platform requires active-passive DR in a second AWS region with an RPO of 15 minutes and RTO under 30 minutes at lower cost than full active-active duplication. Which DR pattern matches?",
 		Options: []string{
 			"Pilot Light — keep core database replication active (e.g., Aurora/RDS cross-region replica) with scaled-down/unlaunched app compute provisioned rapidly via IaC/ASG on failover.",
@@ -77,7 +77,7 @@ var extraSAPQuestions = []ExamQuestion{
 		Explanation:  "Pilot Light keeps live data replicated continuously while scaling stateless compute only during failover, balancing low RPO/RTO with cost.",
 	},
 	{
-		ID: "eq-sap-19", Track: "SAP-C02", Variant: 2, Domain: "Analytics",
+		ID: "eq-sap-19", Track: "SAP-C03", Variant: 2, Domain: "Analytics",
 		Stem: "A company ingests clickstream events from web and mobile apps into an S3 raw data lake and wants analysts to query structured Parquet tables via Athena without running Kafka/Spark clusters. Which pipeline architecture works out of the box?",
 		Options: []string{
 			"Amazon Data Firehose delivering buffered records into S3 paired with AWS Glue Data Catalog tables queried by Athena.",
@@ -85,25 +85,25 @@ var extraSAPQuestions = []ExamQuestion{
 			"Amazon Route 53 TXT records storing JSON events.",
 			"EBS snapshots shared over NFS.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Firehose -> S3 -> Glue Data Catalog -> Athena provides a completely serverless, scalable streaming lake pipeline.",
+		CorrectIndex:      0,
+		Explanation:       "Firehose -> S3 -> Glue Data Catalog -> Athena provides a completely serverless, scalable streaming lake pipeline.",
 		RelatedScenarioID: "m16-sap-firehose-glue-lake",
 	},
 	{
-		ID: "eq-sap-20", Track: "SAP-C02", Variant: 2, Domain: "Security",
+		ID: "eq-sap-20", Track: "SAP-C03", Variant: 2, Domain: "Security",
 		Stem: "An organization runs a delegated IAM team inside a product account that must be allowed to create IAM roles for Lambda/ECS apps, yet must NEVER create an admin role granting more permissions than allowed. How do you enforce that privilege ceiling?",
 		Options: []string{
 			"Require an explicit Permissions Boundary via IAM condition iam:PermissionsBoundary on iam:CreateRole and iam:PutRolePermissionsBoundary, and deny iam:DeleteRolePermissionsBoundary.",
 			"Grant AdministratorAccess to all engineers and audit quarterly.",
-			"Disable CloudTrail management events.",
+			"Replace Organizations SCPs with IAM Access Analyzer findings only.",
 			"Store role names inside an SQS queue.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Mandating a Permissions Boundary on newly created roles prevents delegated creators from escalating beyond the boundary cap.",
+		CorrectIndex:      0,
+		Explanation:       "Mandating a Permissions Boundary on newly created roles prevents delegated creators from escalating beyond the boundary cap.",
 		RelatedScenarioID: "m16-sap-iam-boundary-delegated-admin",
 	},
 	{
-		ID: "eq-sap-21", Track: "SAP-C02", Variant: 2, Domain: "CostOptimization",
+		ID: "eq-sap-21", Track: "SAP-C03", Variant: 2, Domain: "CostOptimization",
 		Stem: "A company operates 120 AWS accounts and uses consolidated billing. One business unit buys 100 EC2 Standard Reserved Instances in its account, and another business unit asks how to prevent unused RIs from going to waste while avoiding cross-team bill shock. What should the FinOps team verify?",
 		Options: []string{
 			"Enable RI/Savings Plans discount sharing at the management account (default on) and configure AWS Cost Categories / Cost Allocation Tags with CUR exports to Athena for accurate chargeback.",
@@ -115,7 +115,7 @@ var extraSAPQuestions = []ExamQuestion{
 		Explanation:  "Consolidated billing pools RI/SP discounts automatically across accounts; Cost Categories and CUR provide granular showback/chargeback reporting.",
 	},
 	{
-		ID: "eq-sap-22", Track: "SAP-C02", Variant: 2, Domain: "DevOps",
+		ID: "eq-sap-22", Track: "SAP-C03", Variant: 2, Domain: "DevOps",
 		Stem: "A platform engineering group wants every development account to self-serve pre-approved, security-reviewed VPC and RDS stacks without giving developers raw iam:CreateRole or ec2:* rights. Which AWS service enables governed self-service vending?",
 		Options: []string{
 			"AWS Service Catalog portfolios with launch constraints backed by vetted CloudFormation templates.",
@@ -127,7 +127,7 @@ var extraSAPQuestions = []ExamQuestion{
 		Explanation:  "Service Catalog lets platform teams publish curated CloudFormation products deployed using scoped launch-constraint roles.",
 	},
 	{
-		ID: "eq-sap-23", Track: "SAP-C02", Variant: 2, Domain: "Networking",
+		ID: "eq-sap-23", Track: "SAP-C03", Variant: 2, Domain: "Networking",
 		Stem: "A company connects its on-premises datacenter to AWS over AWS Direct Connect. Private workloads must reach Amazon S3 over the Direct Connect circuit without traversing the public internet. Which virtual interface type fits?",
 		Options: []string{
 			"A Private Virtual Interface (VIF) reaching VPC Interface Endpoints for S3 (PrivateLink), or a Public VIF advertising AWS S3 prefixes over Direct Connect.",
@@ -139,7 +139,7 @@ var extraSAPQuestions = []ExamQuestion{
 		Explanation:  "Private VIF connects straight into VPC/TGW (where S3 Interface Endpoints run privately); Public VIF accesses public AWS endpoints over DX.",
 	},
 	{
-		ID: "eq-sap-24", Track: "SAP-C02", Variant: 2, Domain: "Storage",
+		ID: "eq-sap-24", Track: "SAP-C03", Variant: 2, Domain: "Storage",
 		Stem: "A healthcare SaaS needs a single shared POSIX filesystem accessible concurrently from EC2 and EKS workloads across three AZs with fine-grained tenant directory isolation via UID/GID. Which architecture satisfies this?",
 		Options: []string{
 			"Amazon EFS with Multi-AZ mount targets (TCP/2049 SG) and dedicated EFS Access Points per tenant.",
@@ -147,14 +147,14 @@ var extraSAPQuestions = []ExamQuestion{
 			"Amazon DynamoDB Global Tables storing binary blobs over NFS.",
 			"Amazon SQS FIFO queues.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "EFS Access Points enforce isolated root directories and POSIX identities over Multi-AZ NFSv4 mounts.",
+		CorrectIndex:      0,
+		Explanation:       "EFS Access Points enforce isolated root directories and POSIX identities over Multi-AZ NFSv4 mounts.",
 		RelatedScenarioID: "m16-sap-efs-shared-posix-tier",
 	},
 
-	// --- SAP-C02 Variant 3: Security, Resilience & Edge Cases (12) ---
+	// --- SAP-C03 Variant 3: Security, Resilience & Edge Cases (12) ---
 	{
-		ID: "eq-sap-25", Track: "SAP-C02", Variant: 3, Domain: "Migration",
+		ID: "eq-sap-25", Track: "SAP-C03", Variant: 3, Domain: "Migration",
 		Stem: "A company operates an on-premises PostgreSQL database (4 TB) that must migrate to Amazon Aurora PostgreSQL with minimal downtime (<15 minutes) while keeping writes flowing during initial bulk load. Which AWS tool automates both full load and CDC replication?",
 		Options: []string{
 			"AWS Database Migration Service (DMS) configured for Full Load + Ongoing Replication (CDC) paired with AWS Schema Conversion Tool (SCT) if needed.",
@@ -166,7 +166,7 @@ var extraSAPQuestions = []ExamQuestion{
 		Explanation:  "DMS performs initial bulk load and streams ongoing CDC changes so cutover happens after replication lag hits near zero.",
 	},
 	{
-		ID: "eq-sap-26", Track: "SAP-C02", Variant: 3, Domain: "Governance",
+		ID: "eq-sap-26", Track: "SAP-C03", Variant: 3, Domain: "Governance",
 		Stem: "A security team must aggregate CloudTrail management and data events from 150 member accounts into one locked S3 bucket in the Log Archive account so no compromised member account can alter or erase its own trail. What should be deployed?",
 		Options: []string{
 			"An AWS Organizations Trail created in the management account (or delegated admin) delivering to the centralized Log Archive S3 bucket encrypted with KMS and protected by Object Lock / bucket policy.",
@@ -174,12 +174,12 @@ var extraSAPQuestions = []ExamQuestion{
 			"One CloudWatch Log Group manually exported weekly.",
 			"SSH cron jobs rsyncing /var/log/messages.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "An Organization Trail automatically records every existing and future member account into central storage that member admins cannot stop or delete.",
+		CorrectIndex:      0,
+		Explanation:       "An Organization Trail automatically records every existing and future member account into central storage that member admins cannot stop or delete.",
 		RelatedScenarioID: "m16-sap-cloudtrail-kms-audit-lake",
 	},
 	{
-		ID: "eq-sap-27", Track: "SAP-C02", Variant: 3, Domain: "Networking",
+		ID: "eq-sap-27", Track: "SAP-C03", Variant: 3, Domain: "Networking",
 		Stem: "Two acquired subsidiaries must interconnect workloads privately via AWS, yet both already use overlapping CIDR 10.0.0.0/16 across dozens of servers that cannot be re-addressed immediately. Which AWS connectivity pattern bypasses CIDR overlap cleanly?",
 		Options: []string{
 			"Expose individual producer services via AWS PrivateLink (NLB + VPC Endpoint Service) consumed via Interface VPC Endpoints in the other VPC.",
@@ -191,7 +191,7 @@ var extraSAPQuestions = []ExamQuestion{
 		Explanation:  "VPC Peering and direct TGW routing prohibit overlapping CIDRs; PrivateLink operates at Layer 4 per-service without requiring non-overlapping CIDRs.",
 	},
 	{
-		ID: "eq-sap-28", Track: "SAP-C02", Variant: 3, Domain: "Resilience",
+		ID: "eq-sap-28", Track: "SAP-C03", Variant: 3, Domain: "Resilience",
 		Stem: "A multi-tenant e-commerce platform uses Amazon CloudFront in front of regional ALBs in us-east-1 and eu-west-1. During a severe primary-region outage, CloudFront must automatically retry GET requests against the secondary region with zero DNS waiting. Which CloudFront feature handles this?",
 		Options: []string{
 			"CloudFront Origin Groups configured with primary and secondary origins plus failover HTTP status codes (5xx).",
@@ -203,7 +203,7 @@ var extraSAPQuestions = []ExamQuestion{
 		Explanation:  "CloudFront Origin Groups fail over inline per request within milliseconds when the primary origin returns configured 5xx/4xx errors.",
 	},
 	{
-		ID: "eq-sap-29", Track: "SAP-C02", Variant: 3, Domain: "Security",
+		ID: "eq-sap-29", Track: "SAP-C03", Variant: 3, Domain: "Security",
 		Stem: "A central platform team uses AWS Secrets Manager to store API keys encrypted with a customer-managed KMS key in Account A. Workloads in Account B need to decrypt and read the secret. Which policies must ALL allow access?",
 		Options: []string{
 			"Account B's IAM identity policy, Account A's Secrets Manager resource-based policy, AND Account A's KMS key policy.",
@@ -215,7 +215,7 @@ var extraSAPQuestions = []ExamQuestion{
 		Explanation:  "Cross-account encrypted secret access requires explicit grants in all three policies: caller IAM policy, secret resource policy, and KMS key policy.",
 	},
 	{
-		ID: "eq-sap-30", Track: "SAP-C02", Variant: 3, Domain: "DevOps",
+		ID: "eq-sap-30", Track: "SAP-C03", Variant: 3, Domain: "DevOps",
 		Stem: "A large enterprise runs dozens of microservices on Amazon EKS across multiple teams and wants strict GitOps cluster reconciliation with IAM-based Kubernetes RBAC managed outside static kubeconfig admin certs. What should you adopt?",
 		Options: []string{
 			"EKS Access Entries mapped to IAM roles with scoped Access Policies plus short-lived IAM TokenReview/exec-plugin authentication.",
@@ -223,12 +223,12 @@ var extraSAPQuestions = []ExamQuestion{
 			"Grant system:masters to every container service account.",
 			"Disable Kubernetes RBAC entirely.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "EKS Access Entries manage IAM-to-Kubernetes RBAC natively via AWS APIs and eliminate risky static admin keys and manual aws-auth ConfigMap edits.",
+		CorrectIndex:      0,
+		Explanation:       "EKS Access Entries manage IAM-to-Kubernetes RBAC natively via AWS APIs and eliminate risky static admin keys and manual aws-auth ConfigMap edits.",
 		RelatedScenarioID: "m4-eks-access-entry-rbac",
 	},
 	{
-		ID: "eq-sap-31", Track: "SAP-C02", Variant: 3, Domain: "Analytics",
+		ID: "eq-sap-31", Track: "SAP-C03", Variant: 3, Domain: "Analytics",
 		Stem: "A financial data lake stores sensitive customer records in S3 registered in AWS Glue Data Catalog. Analysts in Team A should query only non-PII columns while Team B can read full rows via Athena without duplicating S3 buckets. Which service enforces column/row-level governance?",
 		Options: []string{
 			"AWS Lake Formation fine-grained column and row-level data filters.",
@@ -240,7 +240,7 @@ var extraSAPQuestions = []ExamQuestion{
 		Explanation:  "Lake Formation layers centralized database, table, column, and row-level access controls directly over Glue Data Catalog and Athena/EMR/Redshift.",
 	},
 	{
-		ID: "eq-sap-32", Track: "SAP-C02", Variant: 3, Domain: "Storage",
+		ID: "eq-sap-32", Track: "SAP-C03", Variant: 3, Domain: "Storage",
 		Stem: "A multi-petabyte on-premises NAS share must be continuously synchronized into Amazon S3 while preserving POSIX metadata, performing incremental checksum verification, and throttling bandwidth during business hours. Which AWS service fits?",
 		Options: []string{
 			"AWS DataSync with a deployed agent and scheduled incremental tasks.",
@@ -252,7 +252,7 @@ var extraSAPQuestions = []ExamQuestion{
 		Explanation:  "AWS DataSync transfers NFS/SMB/HDFS datasets up to 10× faster than open-source scripts with automatic integrity verification and bandwidth controls.",
 	},
 	{
-		ID: "eq-sap-33", Track: "SAP-C02", Variant: 3, Domain: "Governance",
+		ID: "eq-sap-33", Track: "SAP-C03", Variant: 3, Domain: "Governance",
 		Stem: "An enterprise wants real-time posture visibility across 60 AWS accounts aggregating findings from GuardDuty, Inspector, Macie, and AWS Config into one delegated administrator dashboard aligned to CIS Foundations. Which service provides this?",
 		Options: []string{
 			"AWS Security Hub integrated with AWS Organizations delegated administrator.",
@@ -264,7 +264,7 @@ var extraSAPQuestions = []ExamQuestion{
 		Explanation:  "Security Hub normalizes findings into ASFF across all accounts and evaluates automated compliance standards continuously.",
 	},
 	{
-		ID: "eq-sap-34", Track: "SAP-C02", Variant: 3, Domain: "Compute",
+		ID: "eq-sap-34", Track: "SAP-C03", Variant: 3, Domain: "Compute",
 		Stem: "A company decomposes a monolith into microservices communicating asynchronously across 4 independent AWS accounts inside the same organization. Which service routes domain events reliably across accounts with schema validation and replay?",
 		Options: []string{
 			"Amazon EventBridge custom event buses with cross-account resource policies, rules, and Event Archive/Replay.",
@@ -276,7 +276,7 @@ var extraSAPQuestions = []ExamQuestion{
 		Explanation:  "EventBridge supports secure cross-account event bus delivery, content-based filtering rules, schema registry, and event replay.",
 	},
 	{
-		ID: "eq-sap-35", Track: "SAP-C02", Variant: 3, Domain: "Networking",
+		ID: "eq-sap-35", Track: "SAP-C03", Variant: 3, Domain: "Networking",
 		Stem: "Hybrid applications running on-premises need to resolve AWS private hosted zone names (e.g., payments.services.internal), while EC2 instances inside VPCs must resolve corporate Active Directory domains. Which Route 53 architecture enables bidirectional hybrid DNS?",
 		Options: []string{
 			"Deploy Route 53 Resolver Inbound Endpoints (for on-prem -> AWS queries) and Outbound Endpoints with Forwarding Rules (for AWS -> on-prem queries) shared via AWS RAM.",
@@ -288,7 +288,7 @@ var extraSAPQuestions = []ExamQuestion{
 		Explanation:  "Route 53 Resolver Inbound/Outbound Endpoints provide managed private hybrid DNS resolution across Direct Connect or Site-to-Site VPN.",
 	},
 	{
-		ID: "eq-sap-36", Track: "SAP-C02", Variant: 3, Domain: "CostOptimization",
+		ID: "eq-sap-36", Track: "SAP-C03", Variant: 3, Domain: "CostOptimization",
 		Stem: "A company stores 50 TB of unpredictable customer log files in S3 whose access patterns shift unexpectedly between hot analysis and months of dormancy. Engineering has zero bandwidth to tune custom lifecycle day thresholds. Which storage class optimizes spend automatically?",
 		Options: []string{
 			"Amazon S3 Intelligent-Tiering.",
@@ -300,9 +300,9 @@ var extraSAPQuestions = []ExamQuestion{
 		Explanation:  "S3 Intelligent-Tiering monitors object access patterns and shifts objects seamlessly between Frequent, Infrequent, and Archive Instant Access tiers with zero retrieval fees.",
 	},
 
-	// --- SAP-C02 Variant 4: Advanced Troubleshooting & Multi-Account (12) ---
+	// --- SAP-C03 Variant 4: Advanced Troubleshooting & Multi-Account (12) ---
 	{
-		ID: "eq-sap-37", Track: "SAP-C02", Variant: 4, Domain: "Governance",
+		ID: "eq-sap-37", Track: "SAP-C03", Variant: 4, Domain: "Governance",
 		Stem: "After a company attaches an SCP allowing ONLY ec2:* and s3:* to an OU, even legitimate CloudTrail lookups and IAM role assumptions in those accounts begin failing. Why?",
 		Options: []string{
 			"Allow-list SCPs replace the default FullAWSAccess; every non-listed service (including iam:*, sts:*, cloudtrail:*) becomes implicitly denied.",
@@ -310,12 +310,12 @@ var extraSAPQuestions = []ExamQuestion{
 			"IAM automatically ignores SCPs on member accounts.",
 			"S3 overwrites the SCP after 5 minutes.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "When replacing FullAWSAccess with an allow-list SCP, you must explicitly list all required foundational services or keep FullAWSAccess and use targeted Deny statements.",
+		CorrectIndex:      0,
+		Explanation:       "When replacing FullAWSAccess with an allow-list SCP, you must explicitly list all required foundational services or keep FullAWSAccess and use targeted Deny statements.",
 		RelatedScenarioID: "m2-scp-locks-out-workload",
 	},
 	{
-		ID: "eq-sap-38", Track: "SAP-C02", Variant: 4, Domain: "Networking",
+		ID: "eq-sap-38", Track: "SAP-C03", Variant: 4, Domain: "Networking",
 		Stem: "A multi-account application shares a Route 53 Private Hosted Zone corporation-wide. Spoke VPC 1 resolves payments.services.internal fine, but newly created Spoke VPC 2 gets NXDOMAIN even though both VPCs have DNS support enabled. What step was missed?",
 		Options: []string{
 			"Associating Spoke VPC 2 with the Private Hosted Zone via route53:AssociateVPCWithHostedZone.",
@@ -323,12 +323,12 @@ var extraSAPQuestions = []ExamQuestion{
 			"Adding an MX record inside the public zone.",
 			"Enabling S3 Block Public Access.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Private Hosted Zones only answer DNS queries inside explicitly associated VPCs.",
+		CorrectIndex:      0,
+		Explanation:       "Private Hosted Zones only answer DNS queries inside explicitly associated VPCs.",
 		RelatedScenarioID: "m16-ans-route53-split-dns-multi-vpc",
 	},
 	{
-		ID: "eq-sap-39", Track: "SAP-C02", Variant: 4, Domain: "Resilience",
+		ID: "eq-sap-39", Track: "SAP-C03", Variant: 4, Domain: "Resilience",
 		Stem: "A fleet using an Auto Scaling Group behind an ALB keeps reporting 0 healthy instances after a scaling event, even though Launch Template instances launch fine. Checking DescribeAutoScalingGroups shows TargetGroupARNs is empty and DesiredCapacity is 0. What restores traffic?",
 		Options: []string{
 			"Attach the ALB Target Group ARN to the ASG and raise DesiredCapacity above 0.",
@@ -336,12 +336,12 @@ var extraSAPQuestions = []ExamQuestion{
 			"Attach an S3 bucket policy to the ALB.",
 			"Enable CloudTrail insights.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Without attaching the Target Group ARN and setting DesiredCapacity >= 1, the ASG never launches or registers targets with the load balancer.",
+		CorrectIndex:      0,
+		Explanation:       "Without attaching the Target Group ARN and setting DesiredCapacity >= 1, the ASG never launches or registers targets with the load balancer.",
 		RelatedScenarioID: "m16-sap-asg-launch-template-alb",
 	},
 	{
-		ID: "eq-sap-40", Track: "SAP-C02", Variant: 4, Domain: "Security",
+		ID: "eq-sap-40", Track: "SAP-C03", Variant: 4, Domain: "Security",
 		Stem: "A centralized security account must detect anomalous IAM calls, cryptocurrency mining DNS queries, and port scanning across 40 member accounts without installing host agents. Which service integrates natively via delegated administrator?",
 		Options: []string{
 			"Amazon GuardDuty analyzing CloudTrail, VPC Flow Logs, and DNS logs.",
@@ -349,12 +349,12 @@ var extraSAPQuestions = []ExamQuestion{
 			"Amazon QuickSight spice datasets.",
 			"AWS CodeArtifact npm mirrors.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "GuardDuty aggregates threat-intelligence analysis across accounts completely agentlessly.",
+		CorrectIndex:      0,
+		Explanation:       "GuardDuty aggregates threat-intelligence analysis across accounts completely agentlessly.",
 		RelatedScenarioID: "m15-scs-guardduty-enable-detector",
 	},
 	{
-		ID: "eq-sap-41", Track: "SAP-C02", Variant: 4, Domain: "DevOps",
+		ID: "eq-sap-41", Track: "SAP-C03", Variant: 4, Domain: "DevOps",
 		Stem: "A large enterprise uses AWS Backup to protect critical production S3 buckets and RDS instances across regions. Auditors discover a daily backup plan exists, yet a newly tagged DR bucket (arena-dr-data-m16) is missing recovery points. What should you inspect?",
 		Options: []string{
 			"Verify the Backup Selection includes the bucket ARN or matching tag and references a valid IAM role authorized for AWS Backup.",
@@ -362,12 +362,12 @@ var extraSAPQuestions = []ExamQuestion{
 			"Disable CloudWatch Logs.",
 			"Attach a NAT Gateway to the backup plan.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "AWS Backup only backs up resources explicitly matched by a Backup Selection with a properly scoped backup IAM service role.",
+		CorrectIndex:      0,
+		Explanation:       "AWS Backup only backs up resources explicitly matched by a Backup Selection with a properly scoped backup IAM service role.",
 		RelatedScenarioID: "m16-sap-backup-dr-plan",
 	},
 	{
-		ID: "eq-sap-42", Track: "SAP-C02", Variant: 4, Domain: "Migration",
+		ID: "eq-sap-42", Track: "SAP-C03", Variant: 4, Domain: "Migration",
 		Stem: "A legacy partner requires uploading nightly settlement CSVs via SFTP into an enterprise Amazon S3 data lake without managing EC2 SFTP servers. Which managed AWS service terminates SFTP directly over S3?",
 		Options: []string{
 			"AWS Transfer Family (SFTP endpoint backed directly by S3).",
@@ -379,20 +379,20 @@ var extraSAPQuestions = []ExamQuestion{
 		Explanation:  "AWS Transfer Family provides fully managed SFTP/FTPS/FTP/AS2 endpoints writing files directly into Amazon S3 or EFS with IAM/IdP auth.",
 	},
 	{
-		ID: "eq-sap-43", Track: "SAP-C02", Variant: 4, Domain: "Governance",
+		ID: "eq-sap-43", Track: "SAP-C03", Variant: 4, Domain: "Governance",
 		Stem: "During a security incident, an automated response needs to prevent ANY further API calls from launching EC2 instances in a compromised sandbox account while keeping forensic read-only inspection intact. Which action is fastest and cleanest?",
 		Options: []string{
 			"Move the compromised account into a Quarantine OU with an attached SCP denying ec2:RunInstances and mutating actions while allowing read-only forensic roles.",
 			"Delete the compromised AWS account immediately, wiping forensic evidence.",
 			"Revoke the company corporate Wi-Fi password.",
-			"Disable CloudTrail in the management account.",
+			"Move all workload accounts into the management account directly.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "OU quarantine with a targeted Deny SCP halts attacker lateral actions instantaneously while preserving CloudTrail, VPC, and EBS evidence for investigation.",
+		CorrectIndex:      0,
+		Explanation:       "OU quarantine with a targeted Deny SCP halts attacker lateral actions instantaneously while preserving CloudTrail, VPC, and EBS evidence for investigation.",
 		RelatedScenarioID: "m5-sap-org-ou-move-scp-quarantine",
 	},
 	{
-		ID: "eq-sap-44", Track: "SAP-C02", Variant: 4, Domain: "Resilience",
+		ID: "eq-sap-44", Track: "SAP-C03", Variant: 4, Domain: "Resilience",
 		Stem: "A large enterprise uses Route 53 Application Recovery Controller (ARC) for a critical banking app spanning us-east-1 and us-west-2. Why do architects prefer ARC Routing Controls over editing standard DNS records during a major regional control-plane outage?",
 		Options: []string{
 			"ARC Routing Controls operate on a highly resilient, statically provisioned 5-region data plane that stays available even when primary-region control planes are impaired.",
@@ -404,7 +404,7 @@ var extraSAPQuestions = []ExamQuestion{
 		Explanation:  "ARC separates the recovery data plane from regional AWS control planes so failover switches remain deterministic during severe outages.",
 	},
 	{
-		ID: "eq-sap-45", Track: "SAP-C02", Variant: 4, Domain: "Networking",
+		ID: "eq-sap-45", Track: "SAP-C03", Variant: 4, Domain: "Networking",
 		Stem: "A Transit Gateway connects Production, Shared Services, and Dev VPCs. Dev teams accidentally reach Production databases because automatic route propagation populates every spoke CIDR into a single default TGW route table. How do you enforce segmentation?",
 		Options: []string{
 			"Create separate TGW route tables for Prod and Dev, associate each attachment to its respective table, control propagation explicitly, and add blackhole routes for disallowed CIDRs.",
@@ -412,12 +412,12 @@ var extraSAPQuestions = []ExamQuestion{
 			"Disable VPC DNS support globally.",
 			"Delete the Shared Services VPC.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Transit Gateway supports multiple isolated route tables (VRFs) enabling hub-and-spoke segmentation and explicit blackhole isolation.",
+		CorrectIndex:      0,
+		Explanation:       "Transit Gateway supports multiple isolated route tables (VRFs) enabling hub-and-spoke segmentation and explicit blackhole isolation.",
 		RelatedScenarioID: "m16-ans-tgw-blackhole-prod-isolation",
 	},
 	{
-		ID: "eq-sap-46", Track: "SAP-C02", Variant: 4, Domain: "Security",
+		ID: "eq-sap-46", Track: "SAP-C03", Variant: 4, Domain: "Security",
 		Stem: "A multi-account SaaS uses AWS Control Tower detective guardrails. After an audit flags a non-compliant S3 bucket missing versioning/logging, what happens under a DETECTIVE control versus a PREVENTIVE control?",
 		Options: []string{
 			"Detective controls (AWS Config rules) detect and report non-compliance after creation, whereas Preventive controls (SCPs) block non-compliant API calls upfront.",
@@ -425,12 +425,12 @@ var extraSAPQuestions = []ExamQuestion{
 			"Preventive controls generate only weekly PDF summaries.",
 			"Both operate strictly as VPC Security Groups.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "Control Tower layers SCP preventive guardrails (blocking actions) with AWS Config detective guardrails (flagging drift and existing resources).",
+		CorrectIndex:      0,
+		Explanation:       "Control Tower layers SCP preventive guardrails (blocking actions) with AWS Config detective guardrails (flagging drift and existing resources).",
 		RelatedScenarioID: "m2-control-tower-guardrails",
 	},
 	{
-		ID: "eq-sap-47", Track: "SAP-C02", Variant: 4, Domain: "DevOps",
+		ID: "eq-sap-47", Track: "SAP-C03", Variant: 4, Domain: "DevOps",
 		Stem: "An enterprise standardizes infrastructure delivery by storing standardized CloudFormation templates for logging buckets in Git and automating validation + deployment across environments. Which step verifies syntax errors BEFORE calling CreateStack?",
 		Options: []string{
 			"Run cloudformation validate-template (and cfn-lint / Change Sets for updates) prior to CreateStack.",
@@ -438,12 +438,12 @@ var extraSAPQuestions = []ExamQuestion{
 			"Wait for EC2 status checks to fail.",
 			"Disable IAM permissions on CloudFormation.",
 		},
-		CorrectIndex: 0,
-		Explanation:  "ValidateTemplate catches structural/JSON/YAML issues immediately before CloudFormation attempts provisioning.",
+		CorrectIndex:      0,
+		Explanation:       "ValidateTemplate catches structural/JSON/YAML issues immediately before CloudFormation attempts provisioning.",
 		RelatedScenarioID: "m16-sap-cfn-enterprise-logging-stack",
 	},
 	{
-		ID: "eq-sap-48", Track: "SAP-C02", Variant: 4, Domain: "CostOptimization",
+		ID: "eq-sap-48", Track: "SAP-C03", Variant: 4, Domain: "CostOptimization",
 		Stem: "An analytics warehouse runs Amazon Redshift with sporadic heavy end-of-quarter reporting queries and light daily usage. How do you eliminate paying for peak cluster nodes all quarter?",
 		Options: []string{
 			"Use Redshift Serverless (pay per RPU-second) or provisioned RA3 nodes with Concurrency Scaling and scheduled Pause/Resume.",

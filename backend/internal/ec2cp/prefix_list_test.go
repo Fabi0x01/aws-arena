@@ -63,8 +63,8 @@ func TestManagedPrefixListCRUDAndRAMSharing(t *testing.T) {
 
 	// ModifyManagedPrefixList increments version & adds entry.
 	code, mod := call(owner, "ModifyManagedPrefixList", url.Values{
-		"PrefixListId":     {plID},
-		"AddEntry.1.Cidr":  {"10.20.0.0/16"},
+		"PrefixListId":    {plID},
+		"AddEntry.1.Cidr": {"10.20.0.0/16"},
 	})
 	if code != 200 || !strings.Contains(mod, "<version>2</version>") {
 		t.Fatalf("ModifyManagedPrefixList failed: %d %s", code, mod)

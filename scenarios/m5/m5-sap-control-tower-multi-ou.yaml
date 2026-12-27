@@ -2,7 +2,7 @@ id: m5-sap-control-tower-multi-ou
 title: Provision Sandbox Account via Control Tower Account Factory
 domain: Governance
 difficulty: medium
-cert_tracks: [SAP-C02]
+cert_tracks: [SAP-C03]
 estimated_minutes: 15
 summary: Use Control Tower Account Factory to provision a new team sandbox account inside the governed Sandbox OU.
 regions: [us-east-1]

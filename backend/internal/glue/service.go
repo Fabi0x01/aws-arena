@@ -356,9 +356,9 @@ func (s *Service) runCrawler(ctx context.Context, sid, acct, reg string, c *Craw
 	}
 	c.State = "READY"
 	c.LastCrawl = map[string]any{
-		"Status":         "SUCCEEDED",
-		"MessagePrefix":  fmt.Sprintf("Crawler inferred %d table(s)", created),
-		"StartTime":      float64(time.Now().UTC().Unix()),
+		"Status":        "SUCCEEDED",
+		"MessagePrefix": fmt.Sprintf("Crawler inferred %d table(s)", created),
+		"StartTime":     float64(time.Now().UTC().Unix()),
 	}
 	_ = s.put(ctx, sid, acct, reg, kindCrawler, c.Name, *c)
 	return created
@@ -412,7 +412,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "GetDatabase":
-		var req struct{ Name string `json:"Name"` }
+		var req struct {
+			Name string `json:"Name"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var d Database
 		if !s.get(ctx, sid, acct, reg, kindDB, req.Name, &d) {
@@ -427,7 +429,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DeleteDatabase":
-		var req struct{ Name string `json:"Name"` }
+		var req struct {
+			Name string `json:"Name"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		s.del(ctx, sid, acct, reg, kindDB, req.Name)
 		s.mirrorCatalog(ctx, sid, acct, reg, "DeleteDatabase", req)
@@ -485,7 +489,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "GetTables":
-		var req struct{ DatabaseName string `json:"DatabaseName"` }
+		var req struct {
+			DatabaseName string `json:"DatabaseName"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		if req.DatabaseName != "" {
 			if allowed, reason := s.checkAccess(ctx, sid, acct, reg, caller.PrincipalARN, req.DatabaseName, "", "DESCRIBE"); !allowed {
@@ -527,7 +533,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "GetCrawler":
-		var req struct{ Name string `json:"Name"` }
+		var req struct {
+			Name string `json:"Name"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var c Crawler
 		if !s.get(ctx, sid, acct, reg, kindCrawler, req.Name, &c) {
@@ -542,14 +550,18 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DeleteCrawler":
-		var req struct{ Name string `json:"Name"` }
+		var req struct {
+			Name string `json:"Name"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		s.del(ctx, sid, acct, reg, kindCrawler, req.Name)
 		writeJSON(w, 200, map[string]any{})
 		return true
 
 	case "StartCrawler":
-		var req struct{ Name string `json:"Name"` }
+		var req struct {
+			Name string `json:"Name"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var c Crawler
 		if !s.get(ctx, sid, acct, reg, kindCrawler, req.Name, &c) {
@@ -568,7 +580,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "GetJob":
-		var req struct{ JobName string `json:"JobName"` }
+		var req struct {
+			JobName string `json:"JobName"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var j Job
 		if !s.get(ctx, sid, acct, reg, kindJob, req.JobName, &j) {
@@ -583,7 +597,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DeleteJob":
-		var req struct{ JobName string `json:"JobName"` }
+		var req struct {
+			JobName string `json:"JobName"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		s.del(ctx, sid, acct, reg, kindJob, req.JobName)
 		writeJSON(w, 200, map[string]any{})
@@ -611,22 +627,31 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 					script = string(sb)
 				}
 			}
+			jobCtx, jobCancel := context.WithTimeout(ctx, 2*time.Minute)
+			defer jobCancel()
 			img := "python:3.12-alpine"
-			if !s.isFakeDocker() && !s.docker.ImageExists(ctx, img) {
-				_ = s.docker.PullImage(ctx, img, "")
+			if !s.isFakeDocker() && !s.docker.ImageExists(jobCtx, img) {
+				_ = s.docker.PullImage(jobCtx, img, "")
 			}
-			cid, err := s.docker.RunContainer(ctx, dockerctl.ContainerSpec{
-				Name:   "glue-" + runID,
-				Image:  img,
-				Cmd:    []string{"python3", "-c", script},
-				Labels: map[string]string{"arena.service": "glue", "arena.session": sid},
+			cid, err := s.docker.RunContainer(jobCtx, dockerctl.ContainerSpec{
+				Name:        "glue-" + runID,
+				Image:       img,
+				Cmd:         []string{"python3", "-c", script},
+				CapDrop:     []string{"ALL"},
+				SecurityOpt: []string{"no-new-privileges:true"},
+				PidsLimit:   128,
+				MemoryBytes: 512 << 20,
+				CPUs:        1.0,
+				ReadOnly:    true,
+				Tmpfs:       map[string]string{"/tmp": "rw,noexec,nosuid,size=64m"},
+				Labels:      map[string]string{"aws-arena.session": sid, "aws-arena.role": "glue"},
 			})
 			if err != nil {
 				state = "FAILED"
 				errMsg = err.Error()
 			} else {
-				exitCode, wErr := s.docker.WaitContainer(ctx, cid)
-				logs, _ := s.docker.ContainerLogs(ctx, cid, 200)
+				exitCode, wErr := s.docker.WaitContainer(jobCtx, cid)
+				logs, _ := s.docker.ContainerLogs(context.WithoutCancel(jobCtx), cid, 200)
 				_ = s.docker.StopRemoveContainer(context.Background(), cid)
 				if wErr != nil || exitCode != 0 {
 					state = "FAILED"
@@ -663,7 +688,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "GetJobRuns":
-		var req struct{ JobName string `json:"JobName"` }
+		var req struct {
+			JobName string `json:"JobName"`
+		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		all := listTyped[JobRun](ctx, s, sid, acct, reg, kindJobRun)
 		out := make([]JobRun, 0)

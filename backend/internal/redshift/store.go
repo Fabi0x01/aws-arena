@@ -11,25 +11,25 @@ import (
 )
 
 type Cluster struct {
-	ClusterIdentifier    string `json:"cluster_identifier"`
-	ARN                  string `json:"arn"`
-	DBName               string `json:"db_name"`
-	MasterUsername       string `json:"master_username"`
-	MasterUserPassword   string `json:"master_password,omitempty"`
-	NodeType             string `json:"node_type"`
-	NumberOfNodes        int    `json:"number_of_nodes"`
-	ClusterStatus        string `json:"cluster_status"`
-	EndpointAddress      string `json:"endpoint_address"`
-	Port                 int    `json:"port"`
-	ClusterSubnetGroup   string `json:"cluster_subnet_group_name,omitempty"`
-	VpcId                string `json:"vpc_id,omitempty"`
-	SubnetId             string `json:"subnet_id,omitempty"`
-	VpcSecurityGroupIds  []string `json:"vpc_security_group_ids,omitempty"`
-	PrivateIP            string `json:"private_ip,omitempty"`
-	ContainerID          string `json:"container_id,omitempty"`
-	CreatedAt            string `json:"created_at"`
-	AccountID            string `json:"account_id"`
-	Region               string `json:"region"`
+	ClusterIdentifier   string   `json:"cluster_identifier"`
+	ARN                 string   `json:"arn"`
+	DBName              string   `json:"db_name"`
+	MasterUsername      string   `json:"master_username"`
+	MasterUserPassword  string   `json:"master_password,omitempty"`
+	NodeType            string   `json:"node_type"`
+	NumberOfNodes       int      `json:"number_of_nodes"`
+	ClusterStatus       string   `json:"cluster_status"`
+	EndpointAddress     string   `json:"endpoint_address"`
+	Port                int      `json:"port"`
+	ClusterSubnetGroup  string   `json:"cluster_subnet_group_name,omitempty"`
+	VpcId               string   `json:"vpc_id,omitempty"`
+	SubnetId            string   `json:"subnet_id,omitempty"`
+	VpcSecurityGroupIds []string `json:"vpc_security_group_ids,omitempty"`
+	PrivateIP           string   `json:"private_ip,omitempty"`
+	ContainerID         string   `json:"container_id,omitempty"`
+	CreatedAt           string   `json:"created_at"`
+	AccountID           string   `json:"account_id"`
+	Region              string   `json:"region"`
 }
 
 type SubnetGroup struct {

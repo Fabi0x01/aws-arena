@@ -287,13 +287,13 @@ func TestProxyPreservesHeadContentLengthAndSetsGetContentLength(t *testing.T) {
 		t.Fatalf("GenerateKey: %v", err)
 	}
 	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "localhost"},
-		DNSNames:     []string{"localhost"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "localhost"},
+		DNSNames:              []string{"localhost"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 		IsCA:                  true,
 	}
@@ -530,9 +530,10 @@ func TestClassifyEKSAndVerifyPresignedSTSURL(t *testing.T) {
 	}
 
 	// Double-URI-encoded non-S3 path signature (botocore / AWS CLI v2 EKS AssociateAccessPolicy).
+	doubleNow := time.Now().UTC()
 	doubleReq := httptest.NewRequest(http.MethodPost, "/clusters/demo-eks/access-entries/"+roleEsc+"/access-policies", strings.NewReader(`{}`))
-	amzD := now.Format("20060102T150405Z")
-	ds := now.Format("20060102")
+	amzD := doubleNow.Format("20060102T150405Z")
+	ds := doubleNow.Format("20060102")
 	doubleReq.Header.Set("X-Amz-Date", amzD)
 	pHash := sha256.Sum256([]byte(`{}`))
 	pHex := hex.EncodeToString(pHash[:])

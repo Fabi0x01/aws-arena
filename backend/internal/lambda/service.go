@@ -71,11 +71,11 @@ func eventSourceBelongsToAccount(arn, acct string) bool {
 	return parts[2] == "sqs" || parts[2] == "kinesis" || parts[2] == "dynamodb"
 }
 
-func (s *Service) Store() *Store        { return s.store }
-func (s *Service) Pool() *Pool          { return s.pool }
+func (s *Service) Store() *Store             { return s.store }
+func (s *Service) Pool() *Pool               { return s.pool }
 func (s *Service) SetLogSink(fn LogSink)     { s.logSink = fn }
 func (s *Service) SetTraceSink(fn TraceSink) { s.traceSink = fn }
-func (s *Service) SetPoller(p *Poller)   { s.poller = p }
+func (s *Service) SetPoller(p *Poller)       { s.poller = p }
 
 func parseEFSFileSystemARN(rawARN, acct, reg string) (string, error) {
 	parts := strings.Split(strings.TrimSpace(rawARN), ":")
@@ -318,23 +318,23 @@ func (s *Service) CreateFunctionWithCaller(ctx context.Context, sid, acct, reg s
 	sha := base64.StdEncoding.EncodeToString(sum[:])
 
 	fn := FunctionConfig{
-		FunctionName: name,
-		FunctionArn:  fmt.Sprintf("arn:aws:lambda:%s:%s:function:%s", reg, acct, name),
-		AccountID:    acct,
-		Region:       reg,
-		Runtime:      str("Runtime"),
-		Role:         role,
-		Handler:      str("Handler"),
-		Description:  str("Description"),
-		PackageType:  pkgType,
-		ImageUri:     imgURI,
-		Timeout:      timeout,
-		MemorySize:   mem,
-		CodeSize:     int64(len(zipBytes)),
-		CodeSha256:   sha,
-		Version:      "$LATEST",
-		State:        "Active",
-		LastModified: time.Now().UTC().Format(time.RFC3339),
+		FunctionName:      name,
+		FunctionArn:       fmt.Sprintf("arn:aws:lambda:%s:%s:function:%s", reg, acct, name),
+		AccountID:         acct,
+		Region:            reg,
+		Runtime:           str("Runtime"),
+		Role:              role,
+		Handler:           str("Handler"),
+		Description:       str("Description"),
+		PackageType:       pkgType,
+		ImageUri:          imgURI,
+		Timeout:           timeout,
+		MemorySize:        mem,
+		CodeSize:          int64(len(zipBytes)),
+		CodeSha256:        sha,
+		Version:           "$LATEST",
+		State:             "Active",
+		LastModified:      time.Now().UTC().Format(time.RFC3339),
 		Environment:       envCfg,
 		VpcConfig:         vpcCfg,
 		FileSystemConfigs: fsConfigs,
