@@ -1,5 +1,5 @@
 # Stage 1: build Cloudscape Console SPA
-FROM node:26-alpine AS console-build
+FROM --platform=$BUILDPLATFORM node:26-alpine AS console-build
 WORKDIR /app
 COPY apps/console-web/package*.json ./
 RUN npm ci --no-audit --no-fund
@@ -7,7 +7,7 @@ COPY apps/console-web/ ./
 RUN npm run build
 
 # Stage 2: build Arena Portal SPA
-FROM node:26-alpine AS arena-build
+FROM --platform=$BUILDPLATFORM node:26-alpine AS arena-build
 WORKDIR /app
 COPY apps/arena-web/package*.json ./
 RUN npm ci --no-audit --no-fund
@@ -15,12 +15,14 @@ COPY apps/arena-web/ ./
 RUN npm run build
 
 # Stage 3: compile Go control plane (pure Go, CGO-free)
-FROM golang:1.27-alpine AS go-build
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS go-build
 WORKDIR /src
 COPY backend/go.mod backend/go.sum ./
 RUN go mod download
 COPY backend/ ./
-RUN CGO_ENABLED=0 go build -o /out/aws-arena ./cmd/aws-arena
+ARG TARGETOS=linux
+ARG TARGETARCH
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o /out/aws-arena ./cmd/aws-arena
 
 # Stage 4: minimal runtime image
 FROM alpine:3.25
