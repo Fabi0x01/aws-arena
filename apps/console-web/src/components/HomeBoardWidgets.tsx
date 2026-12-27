@@ -366,7 +366,7 @@ export function HomeBoardWidgets({
                   title: "Estimated USD",
                   type: "bar",
                   data: chartData,
-                  valueFormatter: (val) => formatUSD(val),
+                  valueFormatter: (val: number) => formatUSD(val),
                 },
               ]}
               empty={
