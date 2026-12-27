@@ -1,5 +1,5 @@
 # Stage 1: build Cloudscape Console SPA
-FROM node:22-alpine AS console-build
+FROM node:26-alpine AS console-build
 WORKDIR /app
 COPY apps/console-web/package*.json ./
 RUN npm ci --no-audit --no-fund
@@ -7,7 +7,7 @@ COPY apps/console-web/ ./
 RUN npm run build
 
 # Stage 2: build Arena Portal SPA
-FROM node:22-alpine AS arena-build
+FROM node:26-alpine AS arena-build
 WORKDIR /app
 COPY apps/arena-web/package*.json ./
 RUN npm ci --no-audit --no-fund
