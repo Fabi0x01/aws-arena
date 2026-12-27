@@ -4,12 +4,27 @@ package study
 type ExamQuestion struct {
 	ID                string   `json:"id"`
 	Track             string   `json:"track"`
+	Variant           int      `json:"variant,omitempty"`
 	Domain            string   `json:"domain"`
 	Stem              string   `json:"stem"`
 	Options           []string `json:"options"`
 	CorrectIndex      int      `json:"correct_index"`
 	Explanation       string   `json:"explanation"`
 	RelatedScenarioID string   `json:"related_scenario_id,omitempty"`
+}
+
+// ExamVariantInfo describes a distinct exam variant inside a certification track.
+type ExamVariantInfo struct {
+	Variant       int    `json:"variant"`
+	Name          string `json:"name"`
+	QuestionCount int    `json:"question_count"`
+}
+
+var examVariantNames = map[int]string{
+	1: "Exam 1 — Core Foundations",
+	2: "Exam 2 — Production Architecture & Operations",
+	3: "Exam 3 — Security, Resilience & Edge Cases",
+	4: "Exam 4 — Advanced Troubleshooting & Multi-Account",
 }
 
 // PublicQuestion omits CorrectIndex and Explanation while an exam attempt is in progress.
@@ -860,16 +875,40 @@ var curatedQuestions = []ExamQuestion{
 }
 
 func questionsForTrack(track string) []ExamQuestion {
-	if track == "" || track == "All" {
-		out := make([]ExamQuestion, len(curatedQuestions))
-		copy(out, curatedQuestions)
-		return out
-	}
+	return questionsForTrackVariant(track, 0)
+}
+
+func questionsForTrackVariant(track string, variant int) []ExamQuestion {
 	var out []ExamQuestion
 	for _, q := range curatedQuestions {
-		if q.Track == track {
-			out = append(out, q)
+		if track != "" && track != "All" && q.Track != track {
+			continue
 		}
+		if variant > 0 && q.Variant != variant {
+			continue
+		}
+		out = append(out, q)
+	}
+	return out
+}
+
+func variantsForTrack(track string) []ExamVariantInfo {
+	counts := map[int]int{}
+	for _, q := range curatedQuestions {
+		if q.Track == track && q.Variant > 0 {
+			counts[q.Variant]++
+		}
+	}
+	out := make([]ExamVariantInfo, 0, len(examVariantNames))
+	for v := 1; v <= 4; v++ {
+		if counts[v] == 0 {
+			continue
+		}
+		out = append(out, ExamVariantInfo{
+			Variant:       v,
+			Name:          examVariantNames[v],
+			QuestionCount: counts[v],
+		})
 	}
 	return out
 }
@@ -884,13 +923,33 @@ func questionByID(id string) (ExamQuestion, bool) {
 }
 
 func init() {
-	// Deterministically distribute correct answers evenly across options A–D (0..3).
+	// Mark baseline curatedQuestions as Variant 1 before appending Variants 2-4.
+	for i := range curatedQuestions {
+		if curatedQuestions[i].Variant == 0 {
+			curatedQuestions[i].Variant = 1
+		}
+	}
+	curatedQuestions = append(curatedQuestions, extraSAAQuestions...)
+	curatedQuestions = append(curatedQuestions, extraSOAQuestions...)
+	curatedQuestions = append(curatedQuestions, extraDVAQuestions...)
+	curatedQuestions = append(curatedQuestions, extraSAPQuestions...)
+	curatedQuestions = append(curatedQuestions, extraSCSQuestions...)
+	curatedQuestions = append(curatedQuestions, extraANSQuestions...)
+
+	// Deterministically distribute correct answers evenly across A–D (0..3) within each (track, variant).
+	type groupKey struct {
+		track   string
+		variant int
+	}
+	seen := map[groupKey]int{}
 	for i := range curatedQuestions {
 		q := &curatedQuestions[i]
 		if len(q.Options) != 4 {
 			continue
 		}
-		target := i % 4
+		gk := groupKey{track: q.Track, variant: q.Variant}
+		target := seen[gk] % 4
+		seen[gk]++
 		if q.CorrectIndex != target {
 			q.Options[q.CorrectIndex], q.Options[target] = q.Options[target], q.Options[q.CorrectIndex]
 			q.CorrectIndex = target

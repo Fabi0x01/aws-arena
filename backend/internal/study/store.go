@@ -22,6 +22,7 @@ var (
 	ErrAlreadySubmitted = errors.New("exam attempt already submitted")
 	ErrExamExpired      = errors.New("timed exam deadline expired")
 	ErrInvalidTrack     = errors.New("invalid certification track")
+	ErrInvalidVariant   = errors.New("invalid exam variant")
 )
 
 const timedExamGrace = 30 * time.Second
@@ -73,6 +74,7 @@ type DomainScore struct {
 
 type StartExamRequest struct {
 	Track            string `json:"track"`
+	Variant          int    `json:"variant,omitempty"`
 	Mode             string `json:"mode"` // timed | practice
 	QuestionCount    int    `json:"question_count"`
 	TimeLimitMinutes int    `json:"time_limit_minutes"`
@@ -81,6 +83,7 @@ type StartExamRequest struct {
 type ExamAttemptSummary struct {
 	ID               string  `json:"id"`
 	Track            string  `json:"track"`
+	Variant          int     `json:"variant,omitempty"`
 	Mode             string  `json:"mode"`
 	TimeLimitMinutes int     `json:"time_limit_minutes"`
 	Status           string  `json:"status"`
@@ -107,8 +110,9 @@ type TrackExamInfo struct {
 	PassingScore   int     `json:"passing_score"`
 	PassingPercent float64 `json:"passing_percent"`
 	ExamMinutes    int     `json:"exam_minutes"`
-	QuestionCount  int     `json:"question_count"`
-	CardCount      int     `json:"card_count"`
+	QuestionCount  int               `json:"question_count"`
+	CardCount      int               `json:"card_count"`
+	Variants       []ExamVariantInfo `json:"variants,omitempty"`
 }
 
 type Service struct {
@@ -423,6 +427,7 @@ func (s *Service) ListExamTracks(ctx context.Context) ([]TrackExamInfo, []ExamAt
 			ExamMinutes:    g.ExamMinutes,
 			QuestionCount:  len(questionsForTrack(g.Code)),
 			CardCount:      len(ListFlashcards(g.Code)),
+			Variants:       variantsForTrack(g.Code),
 		})
 	}
 	attempts, err := s.ListExamAttempts(ctx, 25)
@@ -460,13 +465,19 @@ func (s *Service) StartExam(ctx context.Context, req StartExamRequest, now time.
 	if track != "All" && !ValidTrack(track) {
 		return ExamDetailResponse{}, ErrInvalidTrack
 	}
+	if req.Variant < 0 || req.Variant > 4 {
+		return ExamDetailResponse{}, ErrInvalidVariant
+	}
+	if req.Variant > 0 && track == "All" {
+		return ExamDetailResponse{}, ErrInvalidVariant
+	}
 	mode := req.Mode
 	if mode != "practice" {
 		mode = "timed"
 	}
-	pool := questionsForTrack(track)
+	pool := questionsForTrackVariant(track, req.Variant)
 	if len(pool) == 0 {
-		return ExamDetailResponse{}, ErrInvalidTrack
+		return ExamDetailResponse{}, ErrInvalidVariant
 	}
 	count := req.QuestionCount
 	if count <= 0 {
@@ -497,9 +508,9 @@ func (s *Service) StartExam(ctx context.Context, req StartExamRequest, now time.
 	nowStr := now.UTC().Format(time.RFC3339)
 	id := newExamID()
 	_, err := s.db.DB().ExecContext(ctx,
-		`INSERT INTO exam_attempts (id, track, mode, time_limit_minutes, question_ids_json, answers_json, status, total_count, started_at)
-		 VALUES (?, ?, ?, ?, ?, '{}', 'in_progress', ?, ?)`,
-		id, track, mode, mins, string(qidsJSON), count, nowStr,
+		`INSERT INTO exam_attempts (id, track, variant, mode, time_limit_minutes, question_ids_json, answers_json, status, total_count, started_at)
+		 VALUES (?, ?, ?, ?, ?, ?, '{}', 'in_progress', ?, ?)`,
+		id, track, req.Variant, mode, mins, string(qidsJSON), count, nowStr,
 	)
 	if err != nil {
 		return ExamDetailResponse{}, err
@@ -508,6 +519,7 @@ func (s *Service) StartExam(ctx context.Context, req StartExamRequest, now time.
 		Attempt: ExamAttemptSummary{
 			ID:               id,
 			Track:            track,
+			Variant:          req.Variant,
 			Mode:             mode,
 			TimeLimitMinutes: mins,
 			Status:           "in_progress",
@@ -527,9 +539,9 @@ func (s *Service) GetExam(ctx context.Context, id string) (ExamDetailResponse, e
 	var qidsJSON, answersJSON, domainJSON string
 	var passedInt int
 	err := s.db.ReadDB().QueryRowContext(ctx,
-		`SELECT id, track, mode, time_limit_minutes, question_ids_json, answers_json, status, score_percent, correct_count, total_count, passed, domain_scores_json, started_at, submitted_at
+		`SELECT id, track, variant, mode, time_limit_minutes, question_ids_json, answers_json, status, score_percent, correct_count, total_count, passed, domain_scores_json, started_at, submitted_at
 		 FROM exam_attempts WHERE id=?`, id,
-	).Scan(&att.ID, &att.Track, &att.Mode, &att.TimeLimitMinutes, &qidsJSON, &answersJSON, &att.Status,
+	).Scan(&att.ID, &att.Track, &att.Variant, &att.Mode, &att.TimeLimitMinutes, &qidsJSON, &answersJSON, &att.Status,
 		&att.ScorePercent, &att.CorrectCount, &att.TotalCount, &passedInt, &domainJSON, &att.StartedAt, &att.SubmittedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ExamDetailResponse{}, ErrExamNotFound
@@ -619,9 +631,9 @@ func (s *Service) SubmitExam(ctx context.Context, id string, answers map[string]
 	var att ExamAttemptSummary
 	var qidsJSON string
 	err = tx.QueryRowContext(ctx,
-		`SELECT id, track, mode, time_limit_minutes, question_ids_json, status, total_count, started_at
+		`SELECT id, track, variant, mode, time_limit_minutes, question_ids_json, status, total_count, started_at
 		 FROM exam_attempts WHERE id=?`, id,
-	).Scan(&att.ID, &att.Track, &att.Mode, &att.TimeLimitMinutes, &qidsJSON, &att.Status, &att.TotalCount, &att.StartedAt)
+	).Scan(&att.ID, &att.Track, &att.Variant, &att.Mode, &att.TimeLimitMinutes, &qidsJSON, &att.Status, &att.TotalCount, &att.StartedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ExamDetailResponse{}, ErrExamNotFound
 	}
@@ -730,7 +742,7 @@ func (s *Service) ListExamAttempts(ctx context.Context, limit int) ([]ExamAttemp
 		limit = 100
 	}
 	rows, err := s.db.ReadDB().QueryContext(ctx,
-		`SELECT id, track, mode, time_limit_minutes, status, score_percent, correct_count, total_count, passed, started_at, submitted_at
+		`SELECT id, track, variant, mode, time_limit_minutes, status, score_percent, correct_count, total_count, passed, started_at, submitted_at
 		 FROM exam_attempts ORDER BY started_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -740,7 +752,7 @@ func (s *Service) ListExamAttempts(ctx context.Context, limit int) ([]ExamAttemp
 	for rows.Next() {
 		var a ExamAttemptSummary
 		var passedInt int
-		if err := rows.Scan(&a.ID, &a.Track, &a.Mode, &a.TimeLimitMinutes, &a.Status,
+		if err := rows.Scan(&a.ID, &a.Track, &a.Variant, &a.Mode, &a.TimeLimitMinutes, &a.Status,
 			&a.ScorePercent, &a.CorrectCount, &a.TotalCount, &passedInt, &a.StartedAt, &a.SubmittedAt); err != nil {
 			return nil, err
 		}

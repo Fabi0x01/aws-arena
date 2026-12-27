@@ -16,7 +16,7 @@ Thank you for contributing to **AWS Arena**!
 | --- | --- |
 | `backend/` | Go control plane (`cmd/aws-arena`, `cmd/vpc-agent`), IAM/SCP/RCP gateway, service handlers, SQLite store, and Arena engine |
 | `apps/console-web/` | Cloudscape Web Console SPA (80 AWS service pages + Home, Access Portal, Settings) |
-| `apps/arena-web/` | Arena Portal SPA (Scenario Bank, Study Guides, FSRS flashcards, Exam Simulator, AI Studio) |
+| `apps/arena-web/` | Arena Portal SPA (certification-first Scenario Bank, Study Guides, FSRS flashcards, 4-variant Exam Simulator, Pack Import/Export) |
 | `runtime/` | Dockerfiles and init scripts for `vpc-router`, `ec2-al2023`, `ec2-ubuntu`, `cloudshell`, and `lambda-runtime` |
 | `registry/` | Machine-readable Capability Registry (`capabilities.yaml`) |
 | `scenarios/` | Curated hands-on troubleshooting labs (YAML) |
@@ -86,7 +86,7 @@ bash scripts/verify-ui-parity.sh
 1. Follow the full YAML schema and check specification in [docs/scenarios.md](./docs/scenarios.md).
 2. Create a YAML file under `scenarios/` with unique slug `id`, `cert_tracks`, `estimated_minutes`, `setup_steps` (or `terraform_hcl`), `solution_steps`, and deterministic `checks`.
 3. Ensure every `aws.call` operation is listed as `verified: true` in `registry/capabilities.yaml`.
-4. Validate statically with `cd backend && go test ./internal/arena -run TestAllCuratedScenariosValid62` and run 5-stage Live Prove-Out via `POST /api/arena/studio/proveout`.
+4. Validate statically with `cd backend && go test ./internal/arena -run TestAllCuratedScenariosValid` (checks all 80 scenarios and ≥ 20 per track) and run 5-stage Live Prove-Out via `POST /api/arena/studio/proveout`.
 
 ## Legal & Branding
 

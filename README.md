@@ -15,7 +15,7 @@ Studying for AWS certifications and debugging real-world IAM/VPC failures usuall
 
 - **Zero cloud bills & no session timers** — plus Persistent Sandboxes and state Snapshots.
 - **Strict IAM & realistic networking** — an 8-step IAM/SCP/RCP evaluation chain and real `nftables` Security Groups/NACLs, Transit Gateway routing, `dnsmasq` private DNS, and `kind` EKS clusters.
-- **Full Web Console & structured mastery** — an 80-page Cloudscape Console paired with 62 broken-infrastructure labs, Study Guides, FSRS-4.5 flashcards, and server-graded mock exams.
+- **Full Web Console & structured mastery** — an 80-page Cloudscape Console paired with 80 broken-infrastructure labs (≥ 20 per certification), Study Guides, FSRS-4.5 flashcards, and 24 disjoint mock exam variants.
 
 | Capability | AWS Arena | Floci (standalone) | LocalStack (Community / Pro) | AWS Cloud / Skill Builder |
 | --- | --- | --- | --- | --- |
@@ -23,7 +23,7 @@ Studying for AWS certifications and debugging real-world IAM/VPC failures usuall
 | Web Console | 80-page Cloudscape Console + CloudShell | None | Web UI (Pro/Cloud) | Official AWS Console |
 | IAM / SCP / RCP enforcement | 8-step chain + `iam:PassRole` + CloudTrail | Basic / opt-in | Pro for full enforcement | Official AWS IAM |
 | Real VPC / EC2 / EKS / RDS | `nftables`, EC2, Lambda RIE, ECS, `kind` EKS, RDS/Valkey | Wire-protocol services | Container runtimes (Pro) | Official AWS infra |
-| Hands-on labs & mock exams | 62 labs, FSRS-4.5, 6 guides, 72-Q simulator | None | None | Separate paid courses |
+| Hands-on labs & mock exams | 80 labs (≥ 20/cert), FSRS-4.5, 6 guides, 288-Q simulator (4 variants/cert) | None | None | Separate paid courses |
 
 ## Screenshots
 
@@ -34,8 +34,8 @@ Studying for AWS certifications and debugging real-world IAM/VPC failures usuall
 
 | Arena Portal & Active Lab | Timed Exam Simulator |
 | --- | --- |
-| ![AWS Arena Portal showing an active networking lab with Incident Briefing, Console URL, CLI environment, and deterministic checks](./docs/assets/arena-portal.png) | ![Timed Certification Exam Simulator showing progress bar, countdown timer, domain badge, and multiple-choice options](./docs/assets/arena-exam-simulator.png) |
-| *62 curated certification labs with Briefing, CLI env, and deterministic checks.* | *Server-graded questions, countdown timer, and domain score breakdown.* |
+| ![AWS Arena Portal showing the certification-first Scenario Bank picker with 6 certification tracks and 80 hands-on labs](./docs/assets/arena-portal.png) | ![Timed Certification Exam Simulator showing certification track and Exam Variant selectors across 4 disjoint 12-question exams per track](./docs/assets/arena-exam-simulator.png) |
+| *80 curated certification labs (≥ 20 per track) with certification-first selection.* | *4 disjoint 12-question mock exams per track (288 original Qs), server-graded.* |
 
 ## Platform Snapshot
 
@@ -44,10 +44,10 @@ Studying for AWS certifications and debugging real-world IAM/VPC failures usuall
 | Registered Services (`registry/capabilities.yaml`) | **107** |
 | Verified API Operations (`1,707` registered; `3` DynamoDB ops `verified: false`) | **1,704** |
 | Cloudscape Web Console Service Pages (+ Home, Access Portal, Settings) | **80** |
-| Curated Hands-On Scenarios (`SAA-C03`, `SOA-C02`, `DVA-C02`, `SAP-C02`, `SCS-C02`, `ANS-C01`) | **62** |
+| Curated Hands-On Scenarios (`SAA-C03`: 39, `SOA-C02`: 24, `DVA-C02`: 21, `SAP-C02`: 23, `SCS-C02`: 26, `ANS-C01`: 20) | **80** |
 | Certification Study Guides (chapters, decision tables, CLI cheatsheets) | **6** |
 | FSRS-4.5 Spaced-Repetition Flashcards (SQLite-persisted) | **72** |
-| Timed Exam Simulator Questions (server-graded, domain breakdown) | **72** |
+| Timed Exam Simulator Questions (6 tracks × 4 disjoint 12-Q variants, original & MIT-safe) | **288** |
 
 ## What AWS Arena Adds on Top of Floci
 
@@ -56,7 +56,7 @@ Studying for AWS certifications and debugging real-world IAM/VPC failures usuall
 - **Strict Multi-Account IAM & Governance Gateway:** SigV4 enforcement, an official **8-step IAM evaluation chain** (Explicit Deny → Multi-level SCP → RCP → VPCE Policy → Resource Policy → Permissions Boundary → Session Policy → Identity Policy → Implicit Deny), `iam:PassRole`, and SQLite CloudTrail auditing.
 - **Real Linux/Docker Network & Compute Data Plane:** `vpc-router` with `nftables` (stateful SGs + stateless NACLs), Transit Gateway L3 hub-and-spoke & blackhole routes, `dnsmasq` private DNS, IMDSv2 (`169.254.169.254`), unprivileged EC2 (AL2023/Ubuntu) + EBS + SSM `xterm.js`, a custom Go Lambda RIE warm pool, ECS `awsvpc`, `kind` EKS clusters with IAM `TokenReview`, embedded ECR OCI v2 (`:5000`), and on-demand Postgres/MySQL/Valkey/OpenSearch containers.
 - **Cloudscape Web Console (80 service pages):** AWS-style mega-menu, multi-region/account switcher, live global search (`Alt+S`), interactive VPC Resource Map, X-Ray Service Map, Step Functions ASL Graph, CloudShell drawer, and `AccessDenied` decoder.
-- **Hands-On Arena & Exam Mastery:** 62 broken-infrastructure labs with deterministic checks, Persistent Sandboxes & Snapshots, Study Guides, FSRS-4.5 flashcards, anti-cheat Timed Exam Simulator, portable `aws-arena/pack/v1` packs, and BYOK/offline AI Scenario Studio with 5-stage Live Prove-Out.
+- **Hands-On Arena & Exam Mastery:** 80 broken-infrastructure labs (≥ 20 per certification) with certification-first selection and deterministic checks, Persistent Sandboxes & Snapshots, Study Guides, FSRS-4.5 flashcards, anti-cheat Timed Exam Simulator (4 disjoint 12-question variants per track, 288 original questions total), and portable `aws-arena/pack/v1` packs. *(The AI Scenario Studio API & 5-stage Live Prove-Out engine remain available via HTTP while the studio tab is hidden from the default Portal UI.)*
 
 > **Honest Fidelity Tiers:** Not all 107 services share the same runtime depth — core networking/compute/containers/databases run real Docker/Linux engines, 28 services run natively on Floci 2.7.0, and long-tail services (e.g., Neptune, Flink, SWF, Billing/CUR/Pricing) run stateful SQLite control-plane simulations. See the complete breakdown in [docs/architecture.md](./docs/architecture.md).
 
@@ -78,7 +78,7 @@ cd aws-arena
 
 See [docs/quickstart.md](./docs/quickstart.md) for HTTPS/local CA trust, Terraform usage, the certification study loop, and troubleshooting (including macOS port `5000` conflicts and `*.localhost` DNS).
 
-- **Arena Portal, Study Guides, Exam Simulator & AI Studio:** `http://localhost:8080`
+- **Arena Portal, Study Guides & Exam Simulator:** `http://localhost:8080`
 - **Cloud Console (per session):** `http://<session-id>.console.localhost:8080`
 - **AWS API Gateway (`AWS_ENDPOINT_URL`):** `http://127.0.0.1:4566` (HTTPS: `https://127.0.0.1:4567`)
 - **ECR OCI v2 Registry:** `http://127.0.0.1:5000`
@@ -123,7 +123,7 @@ bash scripts/verify-ui-parity.sh   # Console static parity, tsc, vitest, product
 
 # Live E2E checks (require running aws-arena-core; reset active session)
 ./scripts/verify-terraform.sh      # hashicorp/aws init -> apply -> plan (0 drift) -> destroy
-./scripts/verify-m15.sh            # 62 scenarios Live Prove-Out, Study/FSRS, Exams, Packs
+./scripts/verify-m15.sh            # 80 scenarios Live Prove-Out, Study/FSRS, Exams, Packs
 ./scripts/verify-m20.sh            # High-impact services E2E (verify-m1..m20.sh)
 ```
 

@@ -1,0 +1,50 @@
+id: m16-ans-acm-dns-cname-validation
+title: Issue Edge ACM Certificate with Route 53 DNS Validation
+domain: Networking
+difficulty: medium
+cert_tracks: [ANS-C01, SAA-C03, SCS-C02]
+estimated_minutes: 15
+summary: Add the missing Route 53 DNS validation CNAME record for edge.corp.arena so ACM transitions the certificate to ISSUED.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The edge TLS certificate for `edge.corp.arena` is stuck in `PENDING_VALIDATION`.
+  Inspect its `DomainValidationOptions` and insert the matching validation CNAME record into the `corp.arena` hosted zone.
+hints:
+  - Call `acm describe-certificate` to read the required validation CNAME Name and Value.
+  - Upsert that exact CNAME record with `route53 change-resource-record-sets`.
+setup_steps:
+  - id: zone
+    type: aws.call
+    service: route53
+    action: CreateHostedZone
+    params: { Name: corp.arena, PrivateZone: false, CallerReference: m16-acm-edge }
+    save: { zone_id: Id }
+  - id: cert
+    type: aws.call
+    service: acm
+    action: RequestCertificate
+    params: { DomainName: edge.corp.arena, ValidationMethod: DNS }
+    save: { cert_arn: CertificateArn }
+  - id: desc
+    type: aws.call
+    service: acm
+    action: DescribeCertificate
+    params: { CertificateArn: "{{cert_arn}}" }
+    save: { cname_name: Name, cname_value: Value }
+solution_steps:
+  - id: cname
+    type: aws.call
+    service: route53
+    action: ChangeResourceRecordSets
+    params: { HostedZoneId: "{{zone_id}}", ChangeAction: UPSERT, Name: "{{cname_name}}", Type: CNAME, TTL: 300, Value: "{{cname_value}}" }
+checks:
+  - id: issued_ok
+    label: ACM certificate for edge.corp.arena is ISSUED
+    type: aws_resource_assert
+    params: { kind: acm_cert, certificate_arn: "{{cert_arn}}", status: ISSUED }
+  - id: rec_ok
+    label: Validation CNAME record exists in Route 53
+    type: aws_resource_assert
+    params: { kind: route53_record, hosted_zone_id: "{{zone_id}}", name: "{{cname_name}}", record_type: CNAME, value: "{{cname_value}}" }

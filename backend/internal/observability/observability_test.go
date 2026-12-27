@@ -255,3 +255,153 @@ func TestCompositeAlarmNestedASTAndXRaySubsegmentsAndSampling(t *testing.T) {
 		t.Fatalf("expected custom rule deleted: %s", rrAfter.Body.String())
 	}
 }
+
+func TestXRayGroupCRUD(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "xray_grp.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	xs := NewXRayService(d)
+	caller := &sts.CallerIdentity{SessionID: "s1", AccountID: "123456789012"}
+
+	rrCr := httptest.NewRecorder()
+	xs.HandleAWS(rrCr, httptest.NewRequest(http.MethodPost, "/CreateGroup", nil), &gateway.ParsedRequest{
+		Service:   "xray",
+		Operation: "CreateGroup",
+		Region:    "us-east-1",
+		RawBody:   []byte(`{"GroupName":"prod-errors","FilterExpression":"fault = true"}`),
+	}, caller)
+	if rrCr.Code != http.StatusOK {
+		t.Fatalf("CreateGroup failed: %d %s", rrCr.Code, rrCr.Body.String())
+	}
+	var crResp struct {
+		Group struct {
+			GroupName        string `json:"GroupName"`
+			GroupARN         string `json:"GroupARN"`
+			FilterExpression string `json:"FilterExpression"`
+		} `json:"Group"`
+	}
+	if err := json.Unmarshal(rrCr.Body.Bytes(), &crResp); err != nil {
+		t.Fatalf("unmarshal CreateGroup response: %v", err)
+	}
+	if crResp.Group.GroupName != "prod-errors" || crResp.Group.FilterExpression != "fault = true" || !strings.HasPrefix(crResp.Group.GroupARN, "arn:aws:xray:us-east-1:123456789012:group/prod-errors/") {
+		t.Fatalf("unexpected group payload: %+v", crResp.Group)
+	}
+
+	rrList := httptest.NewRecorder()
+	xs.HandleAWS(rrList, httptest.NewRequest(http.MethodPost, "/Groups", nil), &gateway.ParsedRequest{
+		Service:   "xray",
+		Operation: "GetGroups",
+		Region:    "us-east-1",
+		RawBody:   []byte(`{}`),
+	}, caller)
+	if rrList.Code != http.StatusOK || !strings.Contains(rrList.Body.String(), `"GroupName":"prod-errors"`) {
+		t.Fatalf("GetGroups missing prod-errors: %d %s", rrList.Code, rrList.Body.String())
+	}
+
+	rrDel := httptest.NewRecorder()
+	xs.HandleAWS(rrDel, httptest.NewRequest(http.MethodPost, "/DeleteGroup", nil), &gateway.ParsedRequest{
+		Service:   "xray",
+		Operation: "DeleteGroup",
+		Region:    "us-east-1",
+		RawBody:   []byte(`{"GroupName":"prod-errors"}`),
+	}, caller)
+	if rrDel.Code != http.StatusOK {
+		t.Fatalf("DeleteGroup failed: %d %s", rrDel.Code, rrDel.Body.String())
+	}
+
+	rrAfter := httptest.NewRecorder()
+	xs.HandleAWS(rrAfter, httptest.NewRequest(http.MethodPost, "/Groups", nil), &gateway.ParsedRequest{
+		Service:   "xray",
+		Operation: "GetGroups",
+		Region:    "us-east-1",
+		RawBody:   []byte(`{}`),
+	}, caller)
+	if !strings.Contains(rrAfter.Body.String(), `"Groups":[]`) {
+		t.Fatalf("expected empty Groups after delete, got %s", rrAfter.Body.String())
+	}
+}
+
+func TestGuardDutyCreateDetectorEnableFlag(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "gd_enable.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	gd := NewGuardDutyService(d)
+	caller := &sts.CallerIdentity{SessionID: "s1", AccountID: "123456789012", PrincipalARN: "arn:aws:iam::123456789012:root"}
+
+	// CreateDetector with enable:false starts DISABLED
+	rrOff := httptest.NewRecorder()
+	gd.HandleAWS(rrOff, httptest.NewRequest(http.MethodPost, "/detector", nil), &gateway.ParsedRequest{
+		Service:   "guardduty",
+		Operation: "CreateDetector",
+		Region:    "us-east-1",
+		RawBody:   []byte(`{"enable":false}`),
+	}, caller)
+	var offResp struct {
+		DetectorId string `json:"detectorId"`
+	}
+	if err := json.Unmarshal(rrOff.Body.Bytes(), &offResp); err != nil || offResp.DetectorId == "" {
+		t.Fatalf("CreateDetector(enable=false) failed: %d %s", rrOff.Code, rrOff.Body.String())
+	}
+	rrGetOff := httptest.NewRecorder()
+	gd.HandleAWS(rrGetOff, httptest.NewRequest(http.MethodGet, "/detector/"+offResp.DetectorId, nil), &gateway.ParsedRequest{
+		Service:   "guardduty",
+		Operation: "GetDetector",
+		Region:    "us-east-1",
+	}, caller)
+	var detOff GDDetector
+	_ = json.Unmarshal(rrGetOff.Body.Bytes(), &detOff)
+	if detOff.Status != "DISABLED" {
+		t.Fatalf("expected DISABLED detector, got %s", detOff.Status)
+	}
+
+	// UpdateDetector with enable:true transitions to ENABLED
+	rrUpd := httptest.NewRecorder()
+	gd.HandleAWS(rrUpd, httptest.NewRequest(http.MethodPost, "/detector/"+offResp.DetectorId, nil), &gateway.ParsedRequest{
+		Service:   "guardduty",
+		Operation: "UpdateDetector",
+		Region:    "us-east-1",
+		RawBody:   []byte(`{"enable":true}`),
+	}, caller)
+	if rrUpd.Code != http.StatusOK {
+		t.Fatalf("UpdateDetector failed: %d %s", rrUpd.Code, rrUpd.Body.String())
+	}
+	rrGetOn := httptest.NewRecorder()
+	gd.HandleAWS(rrGetOn, httptest.NewRequest(http.MethodGet, "/detector/"+offResp.DetectorId, nil), &gateway.ParsedRequest{
+		Service:   "guardduty",
+		Operation: "GetDetector",
+		Region:    "us-east-1",
+	}, caller)
+	var detOn GDDetector
+	_ = json.Unmarshal(rrGetOn.Body.Bytes(), &detOn)
+	if detOn.Status != "ENABLED" {
+		t.Fatalf("expected ENABLED detector after update, got %s", detOn.Status)
+	}
+
+	// Omitted enable defaults to ENABLED
+	rrDef := httptest.NewRecorder()
+	gd.HandleAWS(rrDef, httptest.NewRequest(http.MethodPost, "/detector", nil), &gateway.ParsedRequest{
+		Service:   "guardduty",
+		Operation: "CreateDetector",
+		Region:    "us-east-1",
+		RawBody:   []byte(`{}`),
+	}, caller)
+	var defResp struct {
+		DetectorId string `json:"detectorId"`
+	}
+	_ = json.Unmarshal(rrDef.Body.Bytes(), &defResp)
+	rrGetDef := httptest.NewRecorder()
+	gd.HandleAWS(rrGetDef, httptest.NewRequest(http.MethodGet, "/detector/"+defResp.DetectorId, nil), &gateway.ParsedRequest{
+		Service:   "guardduty",
+		Operation: "GetDetector",
+		Region:    "us-east-1",
+	}, caller)
+	var detDef GDDetector
+	_ = json.Unmarshal(rrGetDef.Body.Bytes(), &detDef)
+	if detDef.Status != "ENABLED" {
+		t.Fatalf("expected omitted enable to default to ENABLED, got %s", detDef.Status)
+	}
+}

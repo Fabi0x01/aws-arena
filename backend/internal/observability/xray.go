@@ -15,6 +15,7 @@ import (
 const (
 	kindXRaySegment      = "xray_segment"
 	kindXRaySamplingRule = "xray_sampling_rule"
+	kindXRayGroup        = "xray_group"
 )
 
 type XRaySegment struct {
@@ -385,6 +386,61 @@ func (s *XRayService) HandleAWS(w http.ResponseWriter, r *http.Request, p *gatew
 				},
 			}},
 		})
+		return true
+
+	case "CreateGroup":
+		var req struct {
+			GroupName        string `json:"GroupName"`
+			FilterExpression string `json:"FilterExpression"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		if req.GroupName == "" {
+			writeRESTJSON(w, http.StatusBadRequest, map[string]any{"message": "GroupName is required"})
+			return true
+		}
+		grp := map[string]any{
+			"GroupName":        req.GroupName,
+			"GroupARN":         "arn:aws:xray:" + reg + ":" + acct + ":group/" + req.GroupName + "/" + randHex(6),
+			"FilterExpression": req.FilterExpression,
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, kindXRayGroup, req.GroupName, grp)
+		writeRESTJSON(w, http.StatusOK, map[string]any{"Group": grp})
+		return true
+
+	case "GetGroups":
+		groups, _ := ListTyped[map[string]any](ctx, s.store, sid, acct, reg, kindXRayGroup)
+		if groups == nil {
+			groups = []map[string]any{}
+		}
+		sort.Slice(groups, func(i, j int) bool {
+			ni, _ := groups[i]["GroupName"].(string)
+			nj, _ := groups[j]["GroupName"].(string)
+			return ni < nj
+		})
+		writeRESTJSON(w, http.StatusOK, map[string]any{"Groups": groups})
+		return true
+
+	case "DeleteGroup":
+		var req struct {
+			GroupName string `json:"GroupName"`
+			GroupARN  string `json:"GroupARN"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		name := req.GroupName
+		if name == "" && req.GroupARN != "" {
+			if groups, err := ListTyped[map[string]any](ctx, s.store, sid, acct, reg, kindXRayGroup); err == nil {
+				for _, g := range groups {
+					if arn, _ := g["GroupARN"].(string); arn == req.GroupARN {
+						name, _ = g["GroupName"].(string)
+						break
+					}
+				}
+			}
+		}
+		if name != "" {
+			_ = s.store.Delete(ctx, sid, acct, reg, kindXRayGroup, name)
+		}
+		writeRESTJSON(w, http.StatusOK, map[string]any{})
 		return true
 
 	case "GetTraceGraph":

@@ -74,17 +74,33 @@ describe("M15 Study Guides, FSRS, Exam Simulator & Scenario Packs", () => {
   });
 
   it("runs Exam Simulator start -> answer -> submit -> domain breakdown and Scenario Pack dry-run import", async () => {
+    let startPayload: Record<string, unknown> | null = null;
     vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
       if (url === "/api/arena/scenarios") return { ok: true, json: async () => ({ scenarios: [], solved_ids: [] }) };
       if (url === "/api/arena/sessions/current") return { ok: true, json: async () => ({ session: null }) };
       if (url === "/api/arena/exams/tracks") {
-        return { ok: true, json: async () => ({ tracks: [{ code: "SAA-C03", title: "SAA", level: "Associate", passing_score: 720, passing_percent: 72, exam_minutes: 130, question_count: 12, card_count: 12 }], attempts: [] }) };
-      }
-      if (url === "/api/arena/exams/start" && init?.method === "POST") {
         return {
           ok: true,
           json: async () => ({
-            attempt: { id: "ex-1", track: "SAA-C03", mode: "practice", time_limit_minutes: 15, status: "in_progress", score_percent: 0, correct_count: 0, total_count: 1, passed: false, passing_percent: 72, started_at: "2026-12-20T00:00:00Z" },
+            tracks: [{
+              code: "SAA-C03", title: "SAA", level: "Associate", passing_score: 720, passing_percent: 72, exam_minutes: 130, question_count: 48, card_count: 12,
+              variants: [
+                { variant: 1, name: "Exam 1 — Core Foundations", question_count: 12 },
+                { variant: 2, name: "Exam 2 — Production Architecture & Operations", question_count: 12 },
+                { variant: 3, name: "Exam 3 — Security, Resilience & Edge Cases", question_count: 12 },
+                { variant: 4, name: "Exam 4 — Advanced Troubleshooting & Multi-Account", question_count: 12 },
+              ],
+            }],
+            attempts: [],
+          }),
+        };
+      }
+      if (url === "/api/arena/exams/start" && init?.method === "POST") {
+        startPayload = JSON.parse(String(init.body));
+        return {
+          ok: true,
+          json: async () => ({
+            attempt: { id: "ex-1", track: "SAA-C03", variant: 1, mode: "practice", time_limit_minutes: 15, status: "in_progress", score_percent: 0, correct_count: 0, total_count: 1, passed: false, passing_percent: 72, started_at: "2026-12-20T00:00:00Z" },
             questions: [{ id: "eq-1", track: "SAA-C03", domain: "Networking", stem: "What supports transitive VPC routing?", options: ["VPC Peering", "Transit Gateway", "NACL", "EIP"] }],
           }),
         };
@@ -93,7 +109,7 @@ describe("M15 Study Guides, FSRS, Exam Simulator & Scenario Packs", () => {
         return {
           ok: true,
           json: async () => ({
-            attempt: { id: "ex-1", track: "SAA-C03", mode: "practice", time_limit_minutes: 15, status: "submitted", score_percent: 100, correct_count: 1, total_count: 1, passed: true, passing_percent: 72, started_at: "2026-12-20T00:00:00Z", submitted_at: "2026-12-20T00:05:00Z" },
+            attempt: { id: "ex-1", track: "SAA-C03", variant: 1, mode: "practice", time_limit_minutes: 15, status: "submitted", score_percent: 100, correct_count: 1, total_count: 1, passed: true, passing_percent: 72, started_at: "2026-12-20T00:00:00Z", submitted_at: "2026-12-20T00:05:00Z" },
             graded_questions: [{ id: "eq-1", track: "SAA-C03", domain: "Networking", stem: "What supports transitive VPC routing?", options: ["VPC Peering", "Transit Gateway", "NACL", "EIP"], user_answer: 1, correct_index: 1, is_correct: true, explanation: "Transit Gateway is a transitive L3 hub." }],
             domain_scores: { Networking: { domain: "Networking", correct: 1, total: 1, percent: 100 } },
           }),
@@ -112,9 +128,11 @@ describe("M15 Study Guides, FSRS, Exam Simulator & Scenario Packs", () => {
     render(<App />);
     fireEvent.click(screen.getByRole("tab", { name: /exam simulator/i }));
     await waitFor(() => expect(screen.getByRole("button", { name: /start exam/i })).toBeInTheDocument());
+    expect(screen.getByText(/Exam 1 — Core Foundations/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /start exam/i }));
     await waitFor(() => expect(screen.getByText(/What supports transitive VPC routing\?/i)).toBeInTheDocument());
+    expect(startPayload).toMatchObject({ track: "SAA-C03", variant: 1 });
 
     fireEvent.click(screen.getByLabelText(/B\. Transit Gateway/i));
     fireEvent.click(screen.getByRole("button", { name: /submit exam/i }));

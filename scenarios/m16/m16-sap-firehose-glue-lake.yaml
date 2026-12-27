@@ -1,0 +1,69 @@
+id: m16-sap-firehose-glue-lake
+title: Build Serverless Data Lake Ingestion with Firehose and Glue Catalog
+domain: Analytics
+difficulty: medium
+cert_tracks: [SAP-C02, SAA-C03]
+estimated_minutes: 15
+summary: Create Firehose delivery stream clickstream-lake-fh delivering to S3 and define the click_events Glue table.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The raw lake bucket `arena-lake-raw-m16`, IAM role `LakeFirehoseRole`, and Glue database `analytics_m16` already exist.
+  Complete the ingestion pipeline by:
+  1. Creating Firehose delivery stream `clickstream-lake-fh` targeting `arn:aws:s3:::arena-lake-raw-m16`.
+  2. Defining external Glue table `click_events` inside `analytics_m16` pointing to `s3://arena-lake-raw-m16/events/`.
+hints:
+  - Run `firehose create-delivery-stream --delivery-stream-name clickstream-lake-fh --delivery-stream-type DirectPut`.
+  - Run `glue create-table --database-name analytics_m16 --table-input ...`.
+setup_steps:
+  - id: role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: LakeFirehoseRole
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"firehose.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+    save: { role_arn: Arn }
+  - id: bkt
+    type: aws.call
+    service: s3
+    action: CreateBucket
+    params: { Bucket: arena-lake-raw-m16 }
+  - id: db
+    type: aws.call
+    service: glue
+    action: CreateDatabase
+    params: { DatabaseInput: { Name: analytics_m16 } }
+solution_steps:
+  - id: fh
+    type: aws.call
+    service: firehose
+    action: CreateDeliveryStream
+    params:
+      DeliveryStreamName: clickstream-lake-fh
+      DeliveryStreamType: DirectPut
+      S3DestinationConfiguration:
+        RoleARN: "{{role_arn}}"
+        BucketARN: arn:aws:s3:::arena-lake-raw-m16
+  - id: tbl
+    type: aws.call
+    service: glue
+    action: CreateTable
+    params:
+      DatabaseName: analytics_m16
+      TableInput:
+        Name: click_events
+        TableType: EXTERNAL_TABLE
+        StorageDescriptor:
+          Location: s3://arena-lake-raw-m16/events/
+          Columns: [{ Name: event_id, Type: string }]
+checks:
+  - id: fh_ok
+    label: Firehose stream clickstream-lake-fh exists
+    type: aws_resource_assert
+    params: { kind: firehose_stream, name: clickstream-lake-fh }
+  - id: tbl_ok
+    label: Glue table analytics_m16.click_events exists
+    type: aws_resource_assert
+    params: { kind: glue_table, database_name: analytics_m16, name: click_events }

@@ -194,8 +194,18 @@ func ProveOutScenario(ctx context.Context, sm *SessionManager, runner *Runner, r
 	rep.SolutionOK = true
 	runner.SetVars(solVars)
 
-	// Stage 5: verify fixed state passes all checks.
-	rep.FinalChecks = EvaluateChecks(ctx, substituteCheckSpecs(env.Checks, solVars), runner.Deps)
+	// Stage 5: verify fixed state passes all checks (retry briefly for async VPC router reloads).
+	finalSpecs := substituteCheckSpecs(env.Checks, solVars)
+	rep.FinalChecks = EvaluateChecks(ctx, finalSpecs, runner.Deps)
+	for attempt := 0; attempt < 4 && !allChecksPassed(rep.FinalChecks); attempt++ {
+		select {
+		case <-ctx.Done():
+			rep.Error = "fixed state did not pass all checks"
+			return rep
+		case <-time.After(1 * time.Second):
+		}
+		rep.FinalChecks = EvaluateChecks(ctx, finalSpecs, runner.Deps)
+	}
 	if !allChecksPassed(rep.FinalChecks) {
 		rep.Error = "fixed state did not pass all checks"
 		return rep

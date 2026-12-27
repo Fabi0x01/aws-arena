@@ -1,0 +1,61 @@
+id: m16-dva-lambda-prod-alias-concurrency
+title: Configure Live Alias and Reserved Concurrency for Checkout Worker
+domain: Serverless
+difficulty: medium
+cert_tracks: [DVA-C02, SAA-C03]
+estimated_minutes: 15
+summary: Publish an immutable version of checkout-worker-m16, create alias live, and cap reserved concurrency at 5.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The `checkout-worker-m16` Lambda function is invoked directly on `$LATEST` with no concurrency limit, risking downstream database exhaustion.
+  Publish a version, create alias `live` targeting it, and set reserved concurrency to `5`.
+hints:
+  - Run `lambda publish-version --function-name checkout-worker-m16`.
+  - Create alias `live` and run `lambda put-function-concurrency --reserved-concurrent-executions 5`.
+setup_steps:
+  - id: role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: CheckoutWorkerM16Role
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+    save: { role_arn: Arn }
+  - id: fn
+    type: aws.call
+    service: lambda
+    action: CreateFunction
+    params:
+      FunctionName: checkout-worker-m16
+      Runtime: python3.12
+      Handler: index.handler
+      Role: "{{role_arn}}"
+      CodeText: "def handler(e, c): return {'processed': True}"
+solution_steps:
+  - id: ver
+    type: aws.call
+    service: lambda
+    action: PublishVersion
+    params: { FunctionName: checkout-worker-m16 }
+    save: { fn_ver: Version }
+  - id: alias
+    type: aws.call
+    service: lambda
+    action: CreateAlias
+    params: { FunctionName: checkout-worker-m16, Name: live, FunctionVersion: "{{fn_ver}}" }
+  - id: conc
+    type: aws.call
+    service: lambda
+    action: PutFunctionConcurrency
+    params: { FunctionName: checkout-worker-m16, ReservedConcurrentExecutions: 5 }
+checks:
+  - id: alias_ok
+    label: Lambda alias live exists on checkout-worker-m16
+    type: aws_resource_assert
+    params: { kind: lambda_alias, function_name: checkout-worker-m16, name: live }
+  - id: conc_ok
+    label: Reserved concurrency is configured on checkout-worker-m16
+    type: aws_resource_assert
+    params: { kind: lambda_concurrency, function_name: checkout-worker-m16 }

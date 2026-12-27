@@ -1,0 +1,67 @@
+id: m16-sap-backup-dr-plan
+title: Assign Critical S3 Bucket to Enterprise DR Backup Plan
+domain: Operations
+difficulty: medium
+cert_tracks: [SAP-C02, SOA-C02]
+estimated_minutes: 15
+summary: Attach arena-dr-data-m16 to the dr-daily-plan AWS Backup plan using DRBackupRole.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The `dr-daily-vault` and `dr-daily-plan` backup resources exist, but `arena-dr-data-m16` is not protected because no Backup Selection has been created.
+  Create a selection named `dr-critical-selection` using IAM role `DRBackupRole`.
+hints:
+  - List backup plans via `backup list-backup-plans`.
+  - Run `backup create-backup-selection` targeting `arn:aws:s3:::arena-dr-data-m16`.
+setup_steps:
+  - id: role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: DRBackupRole
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"backup.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+    save: { role_arn: Arn }
+  - id: target_bkt
+    type: aws.call
+    service: s3
+    action: CreateBucket
+    params: { Bucket: arena-dr-data-m16 }
+  - id: vault
+    type: aws.call
+    service: backup
+    action: CreateBackupVault
+    params: { BackupVaultName: dr-daily-vault }
+  - id: plan
+    type: aws.call
+    service: backup
+    action: CreateBackupPlan
+    params:
+      BackupPlan:
+        BackupPlanName: dr-daily-plan
+        Rules:
+          - RuleName: dr-daily-rule
+            TargetBackupVaultName: dr-daily-vault
+            ScheduleExpression: cron(0 3 ? * * *)
+    save: { plan_id: BackupPlanId }
+solution_steps:
+  - id: sel
+    type: aws.call
+    service: backup
+    action: CreateBackupSelection
+    params:
+      BackupPlanId: "{{plan_id}}"
+      BackupSelection:
+        SelectionName: dr-critical-selection
+        IamRoleArn: "{{role_arn}}"
+        Resources: ["arn:aws:s3:::arena-dr-data-m16"]
+checks:
+  - id: plan_ok
+    label: Backup plan dr-daily-plan exists
+    type: aws_resource_assert
+    params: { kind: backup_plan, name: dr-daily-plan }
+  - id: sel_ok
+    label: Backup selection dr-critical-selection is attached
+    type: aws_resource_assert
+    params: { kind: backup_selection, backup_plan_id: "{{plan_id}}", name: dr-critical-selection }

@@ -1,0 +1,79 @@
+id: m16-ans-vpc-peering-bidirectional-sg
+title: Complete VPC Peering Route and Database Security Group Access
+domain: Networking
+difficulty: hard
+cert_tracks: [ANS-C01, SAA-C03]
+estimated_minutes: 20
+summary: Accept the pending VPC peering connection, add the return route on the Analytics route table, and allow TCP/5432 from the Frontend CIDR.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The Frontend VPC (`10.230.0.0/16`) requested a peering connection to the Analytics VPC (`10.231.0.0/16`), but:
+  1. The peering connection is still `pending-acceptance`.
+  2. The Analytics route table has no return route to `10.230.0.0/16`.
+  3. The Analytics database Security Group (`analytics-db-sg`) blocks PostgreSQL (`TCP/5432`).
+  Resolve all three issues to restore connectivity.
+hints:
+  - Accept the `pcx-*` peering connection with `ec2 accept-vpc-peering-connection`.
+  - Add route `10.230.0.0/16` -> `pcx-*` on the Analytics route table and authorize ingress TCP/5432 from `10.230.0.0/16` on `analytics-db-sg`.
+setup_steps:
+  - id: vpc_fe
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: "10.230.0.0/16" }
+    save: { vpc_fe: VpcId }
+  - id: vpc_an
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: "10.231.0.0/16" }
+    save: { vpc_an: VpcId }
+  - id: rtb_an
+    type: aws.call
+    service: ec2
+    action: CreateRouteTable
+    params: { VpcId: "{{vpc_an}}" }
+    save: { rtb_an: RouteTableId }
+  - id: sg_db
+    type: aws.call
+    service: ec2
+    action: CreateSecurityGroup
+    params: { VpcId: "{{vpc_an}}", GroupName: analytics-db-sg, GroupDescription: Analytics DB SG }
+    save: { sg_db: GroupId }
+  - id: pcx
+    type: aws.call
+    service: ec2
+    action: CreateVpcPeeringConnection
+    params: { VpcId: "{{vpc_fe}}", PeerVpcId: "{{vpc_an}}" }
+    save: { pcx_id: VpcPeeringConnectionId }
+solution_steps:
+  - id: accept
+    type: aws.call
+    service: ec2
+    action: AcceptVpcPeeringConnection
+    params: { VpcPeeringConnectionId: "{{pcx_id}}" }
+  - id: route_an
+    type: aws.call
+    service: ec2
+    action: CreateRoute
+    params: { RouteTableId: "{{rtb_an}}", DestinationCidrBlock: "10.230.0.0/16", VpcPeeringConnectionId: "{{pcx_id}}" }
+  - id: allow_pg
+    type: aws.call
+    service: ec2
+    action: AuthorizeSecurityGroupIngress
+    params: { GroupId: "{{sg_db}}", IpProtocol: tcp, FromPort: 5432, ToPort: 5432, CidrIp: 10.230.0.0/16 }
+checks:
+  - id: pcx_active
+    label: VPC peering connection is active
+    type: aws_resource_assert
+    params: { kind: vpc_peering, status: active, vpc_id: "{{vpc_fe}}" }
+  - id: route_exists
+    label: Analytics route table routes 10.230.0.0/16 via pcx-
+    type: aws_resource_assert
+    params: { kind: route, route_table_id: "{{rtb_an}}", destination_cidr: "10.230.0.0/16", target_prefix: "pcx-" }
+  - id: sg_5432
+    label: analytics-db-sg allows inbound TCP/5432
+    type: aws_resource_assert
+    params: { kind: sg, id: "{{sg_db}}", protocol: tcp, port: 5432 }

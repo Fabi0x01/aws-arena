@@ -1,0 +1,83 @@
+id: m16-sap-org-scp-audit-protect
+title: Protect Production Accounts from Audit Bucket Deletion via SCP
+domain: Governance
+difficulty: hard
+cert_tracks: [SAP-C02, SCS-C02]
+estimated_minutes: 20
+summary: Create the Workloads OU, attach an SCP denying s3:DeleteBucket, and move PaymentsProd under Workloads.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  Even account administrators inside `PaymentsProd` must be prevented from deleting S3 audit buckets.
+  Create an OU named `Workloads` under the Organization root, create an SCP named `ProtectAuditBuckets` denying `s3:DeleteBucket`, attach it to `Workloads`, and move `PaymentsProd` into the OU.
+hints:
+  - Use `organizations create-organizational-unit`, `create-policy`, `attach-policy`, and `move-account`.
+  - Remember SCPs must include an explicit Allow statement alongside any Deny statement.
+setup_steps:
+  - id: org
+    type: aws.call
+    service: organizations
+    action: CreateOrganization
+    params: { FeatureSet: ALL }
+  - id: root
+    type: aws.call
+    service: organizations
+    action: ListRoots
+    save: { root_id: Id }
+  - id: enable_scp
+    type: aws.call
+    service: organizations
+    action: EnablePolicyType
+    params: { RootId: "{{root_id}}", PolicyType: SERVICE_CONTROL_POLICY }
+  - id: acct
+    type: aws.call
+    service: organizations
+    action: CreateAccount
+    params: { AccountName: PaymentsProd, Email: payments-prod@example.com }
+    save: { acct_id: AccountId }
+solution_steps:
+  - id: ou
+    type: aws.call
+    service: organizations
+    action: CreateOrganizationalUnit
+    params: { ParentId: "{{root_id}}", Name: Workloads }
+    save: { ou_id: Id }
+  - id: scp
+    type: aws.call
+    service: organizations
+    action: CreatePolicy
+    params:
+      Name: ProtectAuditBuckets
+      Description: Deny deleting S3 buckets in Workloads OU
+      Type: SERVICE_CONTROL_POLICY
+      Content: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"},{"Effect":"Deny","Action":"s3:DeleteBucket","Resource":"*"}]}'
+    save: { scp_id: Id }
+  - id: attach
+    type: aws.call
+    service: organizations
+    action: AttachPolicy
+    params: { PolicyId: "{{scp_id}}", TargetId: "{{ou_id}}" }
+  - id: move
+    type: aws.call
+    service: organizations
+    action: MoveAccount
+    params: { AccountId: "{{acct_id}}", SourceParentId: "{{root_id}}", DestinationParentId: "{{ou_id}}" }
+checks:
+  - id: acct_in_ou
+    label: PaymentsProd moved into Workloads OU
+    type: aws_resource_assert
+    params: { kind: org_account_ou, account_name: PaymentsProd, parent_ou_name: Workloads }
+  - id: scp_exists
+    label: SCP ProtectAuditBuckets exists
+    type: aws_resource_assert
+    params: { kind: org_scp, name: ProtectAuditBuckets }
+  - id: deny_del
+    label: s3:DeleteBucket is denied in PaymentsProd
+    type: iam_simulate_call
+    params:
+      account_id: "{{acct_id}}"
+      principal_arn: "arn:aws:iam::{{acct_id}}:role/OrganizationAccountAccessRole"
+      action: s3:DeleteBucket
+      resource: "arn:aws:s3:::prod-audit-logs"
+      expect_allowed: false

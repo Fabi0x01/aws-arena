@@ -404,6 +404,12 @@ export async function resetStudyProgress(track?: string, cardId?: string): Promi
 
 // --- M15: Timed Exam Simulator ---
 
+export interface ExamVariantInfo {
+  variant: number;
+  name: string;
+  question_count: number;
+}
+
 export interface TrackExamInfo {
   code: string;
   title: string;
@@ -413,6 +419,7 @@ export interface TrackExamInfo {
   exam_minutes: number;
   question_count: number;
   card_count: number;
+  variants?: ExamVariantInfo[];
 }
 
 export interface PublicQuestion {
@@ -441,6 +448,7 @@ export interface DomainScore {
 export interface ExamAttemptSummary {
   id: string;
   track: string;
+  variant?: number;
   mode: "timed" | "practice";
   time_limit_minutes: number;
   status: "in_progress" | "submitted";
@@ -468,6 +476,7 @@ export async function fetchExamTracks(): Promise<{ tracks: TrackExamInfo[]; atte
 
 export async function startExam(req: {
   track: string;
+  variant?: number;
   mode: "timed" | "practice";
   question_count: number;
   time_limit_minutes: number;

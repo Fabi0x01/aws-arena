@@ -62,20 +62,33 @@ describe("ArenaPortal", () => {
     stubEventSource();
 
     render(<App />);
+    // Certification-first landing: picker is shown, scenarios are NOT dumped until user picks a track.
+    await waitFor(() => {
+      expect(screen.getByText(/Select a Certification Track/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Broken Public Web Server/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: /ai scenario studio/i })).not.toBeInTheDocument();
+
+    // Select ANS-C01 cert track -> only Broken Public Web Server appears.
+    fireEvent.click(screen.getByRole("button", { name: "Select ANS-C01" }));
     await waitFor(() => {
       expect(screen.getByText(/Broken Public Web Server/i)).toBeInTheDocument();
     });
-    expect(screen.getByText(/Isolated Private Subnet S3/i)).toBeInTheDocument();
-    expect(screen.getByText(/IAM Explicit Deny/i)).toBeInTheDocument();
+    expect(screen.queryByText(/IAM Explicit Deny/i)).not.toBeInTheDocument();
     expect(screen.getByText(/Progress: 1 solved/i)).toBeInTheDocument();
 
-    // Filter by ANS-C01 cert track -> only Broken Public Web Server remains.
-    fireEvent.click(screen.getByRole("button", { name: "ANS-C01" }));
-    expect(screen.getByText(/Broken Public Web Server/i)).toBeInTheDocument();
-    expect(screen.queryByText(/IAM Explicit Deny/i)).not.toBeInTheDocument();
+    // Return to cert picker, then Browse All Labs.
+    fireEvent.click(screen.getByRole("button", { name: /all certifications/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Select a Certification Track/i)).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /browse all labs/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Isolated Private Subnet S3/i)).toBeInTheDocument();
+      expect(screen.getByText(/IAM Explicit Deny/i)).toBeInTheDocument();
+    });
 
-    // Reset filter and test launch -> hint -> check flow.
-    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    // Launch -> hint -> check flow.
     fireEvent.click(screen.getAllByRole("button", { name: /start scenario/i })[0]);
     await waitFor(() => {
       expect(screen.getByRole("link", { name: /open cloud console/i })).toHaveAttribute(
@@ -96,71 +109,25 @@ describe("ArenaPortal", () => {
     });
   });
 
-  it("supports AI Scenario Studio generate, Live Prove-Out, and Save to Bank", async () => {
-    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+  it("hides the AI Scenario Studio tab from the portal navigation", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
       if (url === "/api/arena/scenarios") {
         return { ok: true, json: async () => ({ scenarios: [], solved_ids: [] }) };
       }
       if (url === "/api/arena/sessions/current") {
         return { ok: true, json: async () => ({ session: null }) };
       }
-      if (url === "/api/arena/studio/generate" && init?.method === "POST") {
-        return {
-          ok: true,
-          json: async () => ({
-            attempts: 1,
-            yaml_text: "id: ai-vpc-demo\ntitle: AI VPC Lab\n",
-            envelope: { id: "ai-vpc-demo", title: "AI VPC Lab", domain: "Networking", difficulty: "medium", summary: "s", hints: [] },
-          }),
-        };
-      }
-      if (url === "/api/arena/studio/proveout" && init?.method === "POST") {
-        return {
-          ok: true,
-          json: async () => ({
-            scenario_id: "ai-vpc-demo",
-            valid_static: true,
-            setup_ok: true,
-            broken_verified: true,
-            solution_ok: true,
-            fixed_verified: true,
-            passed: true,
-            duration_ms: 412,
-          }),
-        };
-      }
-      if (url === "/api/arena/studio/scenarios" && init?.method === "POST") {
-        return {
-          ok: true,
-          json: async () => ({
-            scenario: { id: "ai-vpc-demo", title: "AI VPC Lab", domain: "Networking", difficulty: "medium", summary: "s", hints: [] },
-          }),
-        };
-      }
       return { ok: true, json: async () => ({}) };
-    });
-    vi.stubGlobal("fetch", fetchMock);
+    }));
     stubEventSource();
 
     render(<App />);
-    fireEvent.click(screen.getByRole("tab", { name: /ai scenario studio/i }));
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /generate scenario/i })).toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: /scenario bank/i })).toBeInTheDocument();
     });
-
-    fireEvent.click(screen.getByRole("button", { name: /generate scenario/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/Generated ai-vpc-demo in 1 attempt/i)).toBeInTheDocument();
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: /run live prove-out/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/Live Prove-Out PASSED in 412 ms/i)).toBeInTheDocument();
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: /save to bank/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/Saved scenario "ai-vpc-demo" to the Scenario Bank/i)).toBeInTheDocument();
-    });
+    expect(screen.queryByRole("tab", { name: /ai scenario studio/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /exam simulator/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /study guides & fsrs/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /import \/ export packs/i })).toBeInTheDocument();
   });
 });

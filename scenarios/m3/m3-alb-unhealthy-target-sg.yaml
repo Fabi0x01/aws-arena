@@ -40,7 +40,7 @@ setup_steps:
     service: ec2
     action: RunInstances
     params:
-      ImageId: "ami-al2023"
+      ImageId: "ami-arena-al2023"
       InstanceType: "t3.micro"
       SubnetId: "{{sub_id}}"
       SecurityGroupId.1: "{{sg_id}}"

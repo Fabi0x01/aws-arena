@@ -367,6 +367,7 @@ CREATE TABLE IF NOT EXISTS fsrs_review_logs (
 CREATE TABLE IF NOT EXISTS exam_attempts (
     id TEXT PRIMARY KEY,
     track TEXT NOT NULL,
+    variant INTEGER NOT NULL DEFAULT 0,
     mode TEXT NOT NULL,
     time_limit_minutes INTEGER NOT NULL,
     question_ids_json TEXT NOT NULL,

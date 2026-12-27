@@ -1,0 +1,89 @@
+id: m16-ans-tgw-dual-spoke-routing
+title: Restore Bidirectional Spoke Routing Across Transit Gateway
+domain: Networking
+difficulty: hard
+cert_tracks: [ANS-C01, SAP-C02]
+estimated_minutes: 20
+summary: Add missing Transit Gateway spoke routes in both App VPC and Shared Services VPC route tables.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The App VPC (`10.210.0.0/16`) and Shared Services VPC (`10.211.0.0/16`) are both attached to a Transit Gateway, but neither route table points the peer CIDR to the TGW.
+  Add both spoke routes so traffic flows bidirectionally across the hub.
+hints:
+  - Inspect the Transit Gateway ID and both VPC route tables.
+  - Use `ec2 create-route` targeting `--transit-gateway-id` on each spoke route table.
+setup_steps:
+  - id: tgw
+    type: aws.call
+    service: ec2
+    action: CreateTransitGateway
+    params: { Description: m16-dual-spoke-hub }
+    save: { tgw_id: TransitGatewayId }
+  - id: vpc_app
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: 10.210.0.0/16 }
+    save: { vpc_app_id: VpcId }
+  - id: sub_app
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_app_id}}", CidrBlock: 10.210.1.0/24 }
+    save: { sub_app_id: SubnetId }
+  - id: rtb_app
+    type: aws.call
+    service: ec2
+    action: CreateRouteTable
+    params: { VpcId: "{{vpc_app_id}}" }
+    save: { rtb_app_id: RouteTableId }
+  - id: vpc_shared
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: 10.211.0.0/16 }
+    save: { vpc_shared_id: VpcId }
+  - id: sub_shared
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_shared_id}}", CidrBlock: 10.211.1.0/24 }
+    save: { sub_shared_id: SubnetId }
+  - id: rtb_shared
+    type: aws.call
+    service: ec2
+    action: CreateRouteTable
+    params: { VpcId: "{{vpc_shared_id}}" }
+    save: { rtb_shared_id: RouteTableId }
+  - id: att_app
+    type: aws.call
+    service: ec2
+    action: CreateTransitGatewayVpcAttachment
+    params: { TransitGatewayId: "{{tgw_id}}", VpcId: "{{vpc_app_id}}", SubnetIds.1: "{{sub_app_id}}" }
+  - id: att_shared
+    type: aws.call
+    service: ec2
+    action: CreateTransitGatewayVpcAttachment
+    params: { TransitGatewayId: "{{tgw_id}}", VpcId: "{{vpc_shared_id}}", SubnetIds.1: "{{sub_shared_id}}" }
+solution_steps:
+  - id: route_app
+    type: aws.call
+    service: ec2
+    action: CreateRoute
+    params: { RouteTableId: "{{rtb_app_id}}", DestinationCidrBlock: 10.211.0.0/16, TransitGatewayId: "{{tgw_id}}" }
+  - id: route_shared
+    type: aws.call
+    service: ec2
+    action: CreateRoute
+    params: { RouteTableId: "{{rtb_shared_id}}", DestinationCidrBlock: 10.210.0.0/16, TransitGatewayId: "{{tgw_id}}" }
+checks:
+  - id: app_to_shared
+    label: App VPC routes 10.211.0.0/16 via Transit Gateway
+    type: aws_resource_assert
+    params: { kind: route, vpc_id: "{{vpc_app_id}}", route_table_id: "{{rtb_app_id}}", destination_cidr: 10.211.0.0/16, target_prefix: tgw- }
+  - id: shared_to_app
+    label: Shared VPC routes 10.210.0.0/16 via Transit Gateway
+    type: aws_resource_assert
+    params: { kind: route, vpc_id: "{{vpc_shared_id}}", route_table_id: "{{rtb_shared_id}}", destination_cidr: 10.210.0.0/16, target_prefix: tgw- }

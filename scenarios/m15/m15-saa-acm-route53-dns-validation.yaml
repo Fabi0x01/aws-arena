@@ -44,3 +44,7 @@ checks:
     label: ACM certificate status transitions to ISSUED
     type: aws_resource_assert
     params: { kind: acm_cert, certificate_arn: "{{cert_arn}}", status: ISSUED }
+  - id: cname_ok
+    label: Validation CNAME record exists in Route 53
+    type: aws_resource_assert
+    params: { kind: route53_record, hosted_zone_id: "{{zone_id}}", name: "{{cname_name}}", record_type: CNAME, value: "{{cname_value}}" }

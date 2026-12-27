@@ -36,11 +36,11 @@ func TestCuratedContentCountsAndScenarioReferences(t *testing.T) {
 		t.Fatalf("expected 72 flashcards, got %d", len(cards))
 	}
 	qs := questionsForTrack("All")
-	if len(qs) != 72 {
-		t.Fatalf("expected 72 exam questions, got %d", len(qs))
+	if len(qs) != 288 {
+		t.Fatalf("expected 288 exam questions (6 tracks x 4 variants x 12), got %d", len(qs))
 	}
 
-	// Collect all scenario IDs from scenarios/*/*.yaml (requires M15 scenarios present).
+	// Collect all scenario IDs from scenarios/*/*.yaml (requires M15/M16 scenarios present).
 	scenRoot := filepath.Join("..", "..", "..", "scenarios")
 	known := map[string]bool{}
 	_ = filepath.WalkDir(scenRoot, func(path string, d os.DirEntry, err error) error {
@@ -50,8 +50,8 @@ func TestCuratedContentCountsAndScenarioReferences(t *testing.T) {
 		known[strings.TrimSuffix(d.Name(), ".yaml")] = true
 		return nil
 	})
-	if len(known) < 60 {
-		t.Skipf("skipping full M15 scenario ref check until M15 scenarios are created (found %d)", len(known))
+	if len(known) < 80 {
+		t.Skipf("skipping full M16 scenario ref check (found %d)", len(known))
 	}
 
 	for _, g := range guides {
@@ -199,13 +199,13 @@ func TestExamSimulatorAntiCheatGradingAndHTTP(t *testing.T) {
 }
 
 func TestRemediationGuardsAndBalancedAnswers(t *testing.T) {
-	// 1. Answer distribution is evenly balanced across A/B/C/D (18 each across 72 Qs).
+	// 1. Answer distribution is evenly balanced across A/B/C/D (72 each across 288 Qs).
 	dist := [4]int{}
 	for _, q := range questionsForTrack("All") {
 		dist[q.CorrectIndex]++
 	}
-	if dist != [4]int{18, 18, 18, 18} {
-		t.Fatalf("expected balanced A-D distribution [18 18 18 18], got %v", dist)
+	if dist != [4]int{72, 72, 72, 72} {
+		t.Fatalf("expected balanced A-D distribution [72 72 72 72], got %v", dist)
 	}
 
 	st, _ := openTestDB(t)
@@ -246,5 +246,163 @@ func TestRemediationGuardsAndBalancedAnswers(t *testing.T) {
 	}
 	if _, err := svc.SubmitExam(ctx, ex.Attempt.ID, map[string]int{}, now.Add(6*time.Minute)); err != ErrExamExpired {
 		t.Fatalf("expected ErrExamExpired past deadline, got %v", err)
+	}
+}
+
+func tokenizeStem(s string) map[string]bool {
+	stopwords := map[string]bool{
+		"the": true, "and": true, "for": true, "that": true, "with": true, "from": true, "this": true,
+		"are": true, "but": true, "not": true, "have": true, "has": true, "into": true, "via": true,
+		"which": true, "what": true, "when": true, "how": true, "why": true, "should": true, "must": true,
+		"can": true, "only": true, "all": true, "both": true, "each": true, "one": true, "two": true,
+		"your": true, "their": true, "you": true, "use": true, "uses": true, "using": true, "aws": true,
+		"amazon": true, "needs": true, "need": true, "want": true, "wants": true, "without": true,
+		"service": true, "team": true, "company": true, "enterprise": true, "application": true,
+	}
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte(' ')
+		}
+	}
+	out := map[string]bool{}
+	for _, tok := range strings.Fields(b.String()) {
+		if len(tok) > 2 && !stopwords[tok] {
+			out[tok] = true
+		}
+	}
+	return out
+}
+
+func jaccardSim(a, b map[string]bool) float64 {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	inter := 0
+	for k := range a {
+		if b[k] {
+			inter++
+		}
+	}
+	union := len(a) + len(b) - inter
+	return float64(inter) / float64(union)
+}
+
+func TestExamVariantsDisjointUniqueAndBalanced(t *testing.T) {
+	all := questionsForTrack("All")
+	if len(all) != 288 {
+		t.Fatalf("expected 288 questions, got %d", len(all))
+	}
+
+	seenIDs := map[string]bool{}
+	seenStems := map[string]string{}
+	tracks := []string{"SAA-C03", "SOA-C02", "DVA-C02", "SAP-C02", "SCS-C02", "ANS-C01"}
+	tokenSets := make([]map[string]bool, len(all))
+
+	for i, q := range all {
+		if seenIDs[q.ID] {
+			t.Fatalf("duplicate question ID: %s", q.ID)
+		}
+		seenIDs[q.ID] = true
+
+		normStem := strings.ToLower(strings.TrimSpace(q.Stem))
+		if prevID, dup := seenStems[normStem]; dup {
+			t.Fatalf("duplicate exact stem between %s and %s", prevID, q.ID)
+		}
+		seenStems[normStem] = q.ID
+
+		seenOpts := map[string]bool{}
+		for _, opt := range q.Options {
+			no := strings.ToLower(strings.TrimSpace(opt))
+			if seenOpts[no] {
+				t.Fatalf("question %s has duplicate option %q", q.ID, opt)
+			}
+			seenOpts[no] = true
+		}
+		tokenSets[i] = tokenizeStem(q.Stem)
+	}
+
+	// Near-duplicate check across all 288 questions.
+	for i := 0; i < len(all); i++ {
+		for j := i + 1; j < len(all); j++ {
+			sim := jaccardSim(tokenSets[i], tokenSets[j])
+			if sim >= 0.70 {
+				t.Errorf("near-duplicate stems (Jaccard=%.2f): %s (%q) vs %s (%q)", sim, all[i].ID, all[i].Stem, all[j].ID, all[j].Stem)
+			}
+		}
+	}
+
+	// Verify 4 variants x 12 questions per track with zero overlap and [3,3,3,3] balance.
+	for _, tr := range tracks {
+		vars := variantsForTrack(tr)
+		if len(vars) != 4 {
+			t.Fatalf("track %s expected 4 variants, got %d", tr, len(vars))
+		}
+		usedInTrack := map[string]int{}
+		for v := 1; v <= 4; v++ {
+			qs := questionsForTrackVariant(tr, v)
+			if len(qs) != 12 {
+				t.Fatalf("track %s variant %d expected 12 questions, got %d", tr, v, len(qs))
+			}
+			dist := [4]int{}
+			for _, q := range qs {
+				if prevV, exists := usedInTrack[q.ID]; exists {
+					t.Fatalf("question %s appears in both variant %d and %d of %s", q.ID, prevV, v, tr)
+				}
+				usedInTrack[q.ID] = v
+				dist[q.CorrectIndex]++
+			}
+			if dist != [4]int{3, 3, 3, 3} {
+				t.Fatalf("track %s variant %d expected A-D balance [3 3 3 3], got %v", tr, v, dist)
+			}
+		}
+	}
+
+	// HTTP end-to-end check: starting variants 1..4 returns disjoint 12-Q sets and persists variant.
+	st, _ := openTestDB(t)
+	svc := NewService(st)
+	mux := http.NewServeMux()
+	svc.RegisterRoutes(mux)
+
+	seenAcrossVars := map[string]bool{}
+	for v := 1; v <= 4; v++ {
+		body := `{"track":"SAA-C03","variant":` + string(rune('0'+v)) + `,"mode":"timed","question_count":12,"time_limit_minutes":15}`
+		req := httptest.NewRequest(http.MethodPost, "/api/arena/exams/start", bytes.NewBufferString(body))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("variant %d start status=%d body=%s", v, rec.Code, rec.Body.String())
+		}
+		var resp ExamDetailResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Attempt.Variant != v || len(resp.Questions) != 12 {
+			t.Fatalf("variant %d got attempt.variant=%d questions=%d", v, resp.Attempt.Variant, len(resp.Questions))
+		}
+		for _, q := range resp.Questions {
+			if seenAcrossVars[q.ID] {
+				t.Fatalf("HTTP variant %d overlapped question %s", v, q.ID)
+			}
+			seenAcrossVars[q.ID] = true
+		}
+	}
+	if len(seenAcrossVars) != 48 {
+		t.Fatalf("expected 48 unique SAA-C03 questions across 4 variants, got %d", len(seenAcrossVars))
+	}
+
+	// Invalid variant guards.
+	for _, bad := range []string{
+		`{"track":"SAA-C03","variant":5,"mode":"timed","question_count":6,"time_limit_minutes":10}`,
+		`{"track":"All","variant":1,"mode":"timed","question_count":6,"time_limit_minutes":10}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/arena/exams/start", bytes.NewBufferString(bad))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d body=%s", bad, rec.Code, rec.Body.String())
+		}
 	}
 }

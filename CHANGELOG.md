@@ -8,7 +8,7 @@ Open-source release candidate encompassing the full AWS Arena platform.
 
 ### Added
 - **Platform Scale:** **107 registered services** in `registry/capabilities.yaml`, **1,704 verified API operations** (`1,707` total), and **80 Cloudscape Web Console service pages** (plus modular Home Board, IAM Identity Center Access Portal, and Unified Settings).
-- **Hands-On Certification Arena:** **62 curated broken-infrastructure scenarios** across `SAA-C03`, `SOA-C02`, `DVA-C02`, `SAP-C02`, `SCS-C02`, and `ANS-C01`; **6 Study Guides** (19 chapters with decision tables and CLI cheatsheets); **72 FSRS-4.5 flashcards** (SQLite-persisted); **72-question server-graded Timed Exam Simulator** with anti-cheat answer withholding; portable `aws-arena/pack/v1` import/export (up to 100 scenarios / 4 MiB); and BYOK/offline **AI Scenario Studio** with 5-stage Live Prove-Out.
+- **Hands-On Certification Arena:** **80 curated broken-infrastructure scenarios** (`≥ 20` per track: `SAA-C03`: 39, `SOA-C02`: 24, `DVA-C02`: 21, `SAP-C02`: 23, `SCS-C02`: 26, `ANS-C01`: 20) with certification-first Scenario Bank selection; **6 Study Guides** (19 chapters with decision tables and CLI cheatsheets); **72 FSRS-4.5 flashcards** (SQLite-persisted); **288-question server-graded Timed Exam Simulator** (`6` tracks × `4` disjoint 12-question variants, 100% original MIT-safe questions, balanced A–D keys, schema v9 `variant` persistence) with anti-cheat answer withholding; and portable `aws-arena/pack/v1` import/export (up to 100 scenarios / 4 MiB).
 - **Persistent Sandboxes & Multi-Region BFF:** Pause/resume labs with state **Snapshots** (including Floci `/app/data` volume persistence), multi-region BFF routing, SSE live console updates, and automatic AWS Organization & Access Portal bootstrap.
 - **Expanded Services & Real Data Engines:** Added `rds-data`, `docdb`, `memorydb`, `redshift`, `redshift-data`, `bedrock`/`bedrock-runtime` (with optional OpenAI-compatible proxy), `iot`/`iotdata` (MQTT 3.1.1 broker), `codeartifact`, `verifiedpermissions` (`cedar-go`), `appsync` (`gqlparser` + `goja`), `lakeformation`, `globalaccelerator`, `datasync`, `transfer`, `servicecatalog`, `elasticbeanstalk`, `cloudhsmv2`, `application-autoscaling`, `neptune`, `swf`, `kinesisanalyticsv2`, `account`, `billing`/`ce`/`budgets`/`cur`/`pricing`/`freetier`, `sso`/`identitystore`/`sso-oidc`/`portal.sso`, `ram`, `resource-groups`/`tagging`, `securityhub`, `servicediscovery`, `acm-pca`, `codedeploy`, `batch`, `kafka` (MSK), `mq`, `appconfig`/`appconfigdata`, `pipes`, `route53resolver`, `s3tables`, `s3vectors`, and on-demand OpenSearch (`opensearchproject/opensearch:2.11.0`) / Postgres / MySQL / MariaDB / Valkey containers.
 - **Console UX Parity:** Full-page AWS-style create forms & wizards across all service categories, enforced by `scripts/verify-ui-parity.sh` (`useAwsCollection`, `AwsInfoLink`, `helpContent.ts`, and zero simulator-internal copy leaks).
@@ -17,7 +17,14 @@ Open-source release candidate encompassing the full AWS Arena platform.
 ### Changed
 - **Emulator Migration to `floci/floci:2.7.0`:** Replaced the 2.03 GB `aws/aws-emulator` RPM sidecar (one container per `(session, account, region)`) with **`floci/floci:2.7.0`** (~100 MB GraalVM native image, MIT license, **single container per session** with native 12-digit multi-account & multi-region isolation) and optional **`floci/floci-duck:1.2.0`** DuckDB sidecar for Athena SQL.
 - Simplified the API Gateway for plain HTTP Floci calls and native CloudWatch Smithy RPC v2 CBOR forwarding.
+- Updated the Arena Portal Scenario Bank to a certification-first 6-card picker (`Browse All Labs` preserved) and hid the AI Scenario Studio tab from the default UI while keeping `/api/arena/studio/proveout` intact for Live Prove-Out.
 - Updated `setup.sh` confirmation prompts to accurately reflect `--prebuilt` mode.
+
+### Fixed
+- Implemented missing X-Ray `CreateGroup`, `GetGroups`, and `DeleteGroup` handlers in `backend/internal/observability/xray.go` (fixing `m15-dva-xray-trace-group` and `m16-dva-stepfunctions-xray-logs`).
+- Honored optional `{"enable": false}` on GuardDuty `CreateDetector` so disabled-detector labs start in `DISABLED` state (`m15-scs-guardduty-enable-detector`).
+- Added bounded `4 × 1s` retry on Live Prove-Out Stage 5 (`FinalChecks`) to absorb async `vpc-agent` route reloads (`m3-lambda-vpc-vpce-s3`).
+- Updated M3/M15/M16 EC2 scenarios to reference seeded `ami-arena-al2023` instead of `ami-al2023`, and added a Route 53 validation CNAME assertion to `m15-saa-acm-route53-dns-validation`.
 
 ### Security
 - Closed a Terraform HCL sandbox bypass where `${...}` / `%{...}` templates inside heredocs were stripped before `tfDangerousFn` validation.

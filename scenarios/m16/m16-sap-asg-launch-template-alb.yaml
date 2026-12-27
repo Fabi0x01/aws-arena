@@ -1,0 +1,69 @@
+id: m16-sap-asg-launch-template-alb
+title: Wire Auto Scaling Fleet to Target Group and Restore Capacity
+domain: Compute
+difficulty: medium
+cert_tracks: [SAP-C02, SAA-C03]
+estimated_minutes: 15
+summary: Attach target group sap-web-tg to Auto Scaling Group sap-web-asg and scale desired capacity to 2.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The `sap-web-asg` Auto Scaling Group is configured with desired capacity `0` and is detached from the `sap-web-tg` load balancer target group.
+  Attach `sap-web-tg` to `sap-web-asg` and raise desired capacity to `2`.
+hints:
+  - Run `autoscaling attach-load-balancer-target-groups`.
+  - Run `autoscaling set-desired-capacity --auto-scaling-group-name sap-web-asg --desired-capacity 2`.
+setup_steps:
+  - id: vpc
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: 10.240.0.0/16 }
+    save: { vpc_id: VpcId }
+  - id: sub
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_id}}", CidrBlock: 10.240.1.0/24, AvailabilityZone: us-east-1a }
+    save: { sub_id: SubnetId }
+  - id: tg
+    type: aws.call
+    service: elbv2
+    action: CreateTargetGroup
+    params: { Name: sap-web-tg, Protocol: HTTP, Port: 80, VpcId: "{{vpc_id}}", TargetType: instance }
+    save: { tg_arn: TargetGroupArn }
+  - id: lt
+    type: aws.call
+    service: ec2
+    action: CreateLaunchTemplate
+    params: { LaunchTemplateName: sap-web-lt, LaunchTemplateData.ImageId: ami-arena-al2023, LaunchTemplateData.InstanceType: t3.micro }
+    save: { lt_id: LaunchTemplateId }
+  - id: asg
+    type: aws.call
+    service: autoscaling
+    action: CreateAutoScalingGroup
+    params:
+      AutoScalingGroupName: sap-web-asg
+      LaunchTemplate.LaunchTemplateId: "{{lt_id}}"
+      LaunchTemplate.Version: "$Latest"
+      MinSize: 0
+      MaxSize: 4
+      DesiredCapacity: 0
+      VPCZoneIdentifier: "{{sub_id}}"
+solution_steps:
+  - id: attach_tg
+    type: aws.call
+    service: autoscaling
+    action: AttachLoadBalancerTargetGroups
+    params: { AutoScalingGroupName: sap-web-asg, TargetGroupARNs.member.1: "{{tg_arn}}" }
+  - id: scale_up
+    type: aws.call
+    service: autoscaling
+    action: SetDesiredCapacity
+    params: { AutoScalingGroupName: sap-web-asg, DesiredCapacity: 2 }
+checks:
+  - id: asg_ok
+    label: ASG sap-web-asg has desired capacity >= 2 and sap-web-tg attached
+    type: aws_resource_assert
+    params: { kind: asg, name: sap-web-asg, min_desired: 2, target_group_arn: "{{tg_arn}}" }

@@ -46,20 +46,20 @@ fi
 
 curl -fsS -X DELETE "$PORTAL/api/arena/sessions/current" >/dev/null 2>&1 || true
 
-echo "[verify-m15] --- 1. Scenario Bank Count & Track Coverage (62+) ---"
+echo "[verify-m15] --- 1. Scenario Bank Count & Track Coverage (80+, >=20/track) ---"
 curl -fsS "$PORTAL/api/arena/scenarios" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 sc = d["scenarios"]
 print(f"Loaded scenarios: {len(sc)}")
-assert len(sc) >= 62, f"expected >=62 scenarios, got {len(sc)}"
+assert len(sc) >= 80, f"expected >=80 scenarios, got {len(sc)}"
 tracks = {}
 for s in sc:
     for t in s.get("cert_tracks", []):
         tracks[t] = tracks.get(t, 0) + 1
 print("Tracks:", dict(sorted(tracks.items())))
 for t in ["SAA-C03", "SOA-C02", "DVA-C02", "SAP-C02", "SCS-C02", "ANS-C01"]:
-    assert tracks.get(t, 0) >= 8, f"track {t} has <8 scenarios"
+    assert tracks.get(t, 0) >= 20, f"track {t} has <20 scenarios ({tracks.get(t, 0)})"
 '
 
 echo "[verify-m15] --- 2. Live Prove-Out for ALL 32 M15 scenarios ---"

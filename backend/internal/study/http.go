@@ -38,7 +38,7 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux) {
 			}
 		}
 		resp, err := s.GetQueue(r.Context(), track, limit, time.Now().UTC())
-		if errors.Is(err, ErrInvalidTrack) {
+		if errors.Is(err, ErrInvalidTrack) || errors.Is(err, ErrInvalidVariant) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
@@ -116,7 +116,7 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux) {
 			return
 		}
 		resp, err := s.StartExam(r.Context(), req, time.Now().UTC())
-		if errors.Is(err, ErrInvalidTrack) {
+		if errors.Is(err, ErrInvalidTrack) || errors.Is(err, ErrInvalidVariant) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}

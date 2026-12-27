@@ -37,7 +37,7 @@ setup_steps:
     type: aws.call
     service: ec2
     action: CreateLaunchTemplate
-    params: { LaunchTemplateName: web-lt-m15, LaunchTemplateData.ImageId: ami-al2023, LaunchTemplateData.InstanceType: t3.micro }
+    params: { LaunchTemplateName: web-lt-m15, LaunchTemplateData.ImageId: ami-arena-al2023, LaunchTemplateData.InstanceType: t3.micro }
     save: { lt_id: LaunchTemplateId }
   - id: asg
     type: aws.call

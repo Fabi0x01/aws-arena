@@ -1,0 +1,63 @@
+id: m16-ans-wafv2-regional-alb-protect
+title: Protect Edge API Load Balancer with Regional WAFv2 Web ACL
+domain: Networking
+difficulty: medium
+cert_tracks: [ANS-C01, SCS-C02]
+estimated_minutes: 15
+summary: Attach the regional WAFv2 Web ACL api-shield-acl to the api-edge-alb Application Load Balancer.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The `api-shield-acl` Web ACL is deployed in `us-east-1` (`REGIONAL` scope), but `api-edge-alb` is still exposed without WAF inspection.
+  Associate `api-shield-acl` with `api-edge-alb`.
+hints:
+  - Retrieve the Web ACL ARN via `wafv2 list-web-acls --scope REGIONAL`.
+  - Retrieve the ALB ARN via `elbv2 describe-load-balancers` and run `wafv2 associate-web-acl`.
+setup_steps:
+  - id: vpc
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: 10.218.0.0/16 }
+    save: { vpc_id: VpcId }
+  - id: sub1
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_id}}", CidrBlock: 10.218.1.0/24, AvailabilityZone: us-east-1a }
+    save: { sub1_id: SubnetId }
+  - id: sub2
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_id}}", CidrBlock: 10.218.2.0/24, AvailabilityZone: us-east-1b }
+    save: { sub2_id: SubnetId }
+  - id: alb
+    type: aws.call
+    service: elbv2
+    action: CreateLoadBalancer
+    params: { Name: api-edge-alb, Type: application, Subnets.member.1: "{{sub1_id}}", Subnets.member.2: "{{sub2_id}}" }
+    save: { alb_arn: LoadBalancerArn }
+  - id: acl
+    type: aws.call
+    service: wafv2
+    action: CreateWebACL
+    params:
+      Name: api-shield-acl
+      Scope: REGIONAL
+      DefaultAction: { Allow: {} }
+      VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: apiShield }
+      Rules: []
+    save: { acl_arn: ARN }
+solution_steps:
+  - id: assoc
+    type: aws.call
+    service: wafv2
+    action: AssociateWebACL
+    params: { WebACLArn: "{{acl_arn}}", ResourceArn: "{{alb_arn}}" }
+checks:
+  - id: waf_ok
+    label: WAFv2 api-shield-acl is associated with api-edge-alb
+    type: aws_resource_assert
+    params: { kind: waf_association, resource_arn: "{{alb_arn}}", web_acl_arn: "{{acl_arn}}" }

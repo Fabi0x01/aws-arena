@@ -1,0 +1,56 @@
+id: m16-ans-nacl-ephemeral-egress
+title: Fix Stateless NACL Blocking Outbound Ephemeral Return Traffic
+domain: Networking
+difficulty: easy
+cert_tracks: [ANS-C01, SOA-C02]
+estimated_minutes: 10
+summary: Allow outbound ephemeral TCP ports 1024-65535 on the custom subnet Network ACL so HTTP return packets are not dropped.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  A public subnet's custom Network ACL allows inbound TCP/80 from `0.0.0.0/0`, but outbound return traffic is dropped because no ephemeral port rule exists.
+  Add an outbound ALLOW rule for TCP ports `1024-65535` to `0.0.0.0/0`.
+hints:
+  - Network ACLs are stateless and evaluate inbound and outbound rules independently.
+  - Run `ec2 create-network-acl-entry --egress --rule-number 100 --protocol 6 --port-range From=1024,To=65535 --rule-action allow --cidr-block 0.0.0.0/0`.
+setup_steps:
+  - id: vpc
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: "10.205.0.0/16" }
+    save: { vpc_id: VpcId }
+  - id: subnet
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_id}}", CidrBlock: "10.205.1.0/24" }
+    save: { subnet_id: SubnetId }
+  - id: nacl
+    type: aws.call
+    service: ec2
+    action: CreateNetworkAcl
+    params: { VpcId: "{{vpc_id}}" }
+    save: { nacl_id: NetworkAclId }
+  - id: nacl_in
+    type: aws.call
+    service: ec2
+    action: CreateNetworkAclEntry
+    params: { NetworkAclId: "{{nacl_id}}", RuleNumber: 100, Protocol: "6", RuleAction: "allow", Egress: "false", CidrBlock: "0.0.0.0/0", PortRange.From: 80, PortRange.To: 80 }
+  - id: nacl_assoc
+    type: aws.call
+    service: ec2
+    action: ReplaceNetworkAclAssociation
+    params: { NetworkAclId: "{{nacl_id}}", SubnetId: "{{subnet_id}}" }
+solution_steps:
+  - id: fix_nacl_ephemeral
+    type: aws.call
+    service: ec2
+    action: CreateNetworkAclEntry
+    params: { NetworkAclId: "{{nacl_id}}", RuleNumber: 100, Protocol: "6", RuleAction: "allow", Egress: "true", CidrBlock: "0.0.0.0/0", PortRange.From: 1024, PortRange.To: 65535 }
+checks:
+  - id: nacl_ephemeral
+    label: NACL allows outbound ephemeral TCP 1024-65535
+    type: aws_resource_assert
+    params: { kind: nacl, id: "{{nacl_id}}", expect: "egress_ephemeral" }

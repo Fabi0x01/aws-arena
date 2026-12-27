@@ -1,0 +1,62 @@
+id: m16-sap-iam-boundary-delegated-admin
+title: Cap Delegated Role Privileges with an IAM Permissions Boundary
+domain: Security
+difficulty: medium
+cert_tracks: [SAP-C02, SCS-C02]
+estimated_minutes: 15
+summary: Attach AppTeamBoundary to DelegatedAppRole so it retains s3:PutObject access but cannot escalate via iam:CreateUser.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  `DelegatedAppRole` currently holds broad `*:*` inline permissions. To prevent privilege escalation without removing its identity policy, attach the managed policy `AppTeamBoundary` (which allows only `s3:*`) as its IAM Permissions Boundary.
+hints:
+  - Create or locate managed policy `AppTeamBoundary` allowing `s3:*` on `*`.
+  - Run `iam put-role-permissions-boundary --role-name DelegatedAppRole --permissions-boundary <policy-arn>`.
+setup_steps:
+  - id: role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: DelegatedAppRole
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"sts:AssumeRole"}]}'
+  - id: admin_pol
+    type: aws.call
+    service: iam
+    action: PutRolePolicy
+    params:
+      RoleName: DelegatedAppRole
+      PolicyName: BroadDevAccess
+      PolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}'
+  - id: boundary_pol
+    type: aws.call
+    service: iam
+    action: CreatePolicy
+    params:
+      PolicyName: AppTeamBoundary
+      PolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}'
+    save: { pol_arn: Arn }
+solution_steps:
+  - id: attach_boundary
+    type: aws.call
+    service: iam
+    action: PutRolePermissionsBoundary
+    params: { RoleName: DelegatedAppRole, PermissionsBoundary: "{{pol_arn}}" }
+checks:
+  - id: s3_allowed
+    label: DelegatedAppRole can still call s3:PutObject
+    type: iam_simulate_call
+    params:
+      principal_arn: arn:aws:iam::111111111111:role/DelegatedAppRole
+      action: s3:PutObject
+      resource: arn:aws:s3:::app-data/object.json
+      expect_allowed: true
+  - id: iam_denied
+    label: DelegatedAppRole is denied iam:CreateUser by boundary
+    type: iam_simulate_call
+    params:
+      principal_arn: arn:aws:iam::111111111111:role/DelegatedAppRole
+      action: iam:CreateUser
+      resource: "*"
+      expect_allowed: false

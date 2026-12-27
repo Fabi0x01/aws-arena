@@ -13,20 +13,20 @@ briefing: |
   Publish version 2 specifying `InstanceType` `t3.small`.
 hints:
   - Check existing versions with `ec2 describe-launch-template-versions`.
-  - Run `ec2 create-launch-template-version --launch-template-name app-golden-lt --launch-template-data '{"InstanceType":"t3.small","ImageId":"ami-al2023"}'`.
+  - Run `ec2 create-launch-template-version --launch-template-name app-golden-lt --launch-template-data '{"InstanceType":"t3.small","ImageId":"ami-arena-al2023"}'`.
 setup_steps:
   - id: lt
     type: aws.call
     service: ec2
     action: CreateLaunchTemplate
-    params: { LaunchTemplateName: app-golden-lt, LaunchTemplateData.ImageId: ami-al2023, LaunchTemplateData.InstanceType: t3.micro }
+    params: { LaunchTemplateName: app-golden-lt, LaunchTemplateData.ImageId: ami-arena-al2023, LaunchTemplateData.InstanceType: t3.micro }
     save: { lt_id: LaunchTemplateId }
 solution_steps:
   - id: v2
     type: aws.call
     service: ec2
     action: CreateLaunchTemplateVersion
-    params: { LaunchTemplateId: "{{lt_id}}", LaunchTemplateData.ImageId: ami-al2023, LaunchTemplateData.InstanceType: t3.small }
+    params: { LaunchTemplateId: "{{lt_id}}", LaunchTemplateData.ImageId: ami-arena-al2023, LaunchTemplateData.InstanceType: t3.small }
 checks:
   - id: lt_ok
     label: Launch template app-golden-lt has version >= 2

@@ -158,8 +158,16 @@ func (s *GuardDutyService) HandleAWS(w http.ResponseWriter, r *http.Request, p *
 
 	switch p.Operation {
 	case "CreateDetector":
+		var req struct {
+			Enable *bool `json:"enable"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		status := "ENABLED"
+		if req.Enable != nil && !*req.Enable {
+			status = "DISABLED"
+		}
 		id := randHex(16)
-		det := GDDetector{DetectorId: id, Status: "ENABLED", Features: defaultGDFeatures(), CreatedAt: time.Now().UTC().Format(time.RFC3339), AccountID: acct, Region: reg}
+		det := GDDetector{DetectorId: id, Status: status, Features: defaultGDFeatures(), CreatedAt: time.Now().UTC().Format(time.RFC3339), AccountID: acct, Region: reg}
 		_ = s.store.Put(ctx, sid, acct, reg, kindGDDetector, id, det)
 		writeRESTJSON(w, http.StatusOK, map[string]any{"detectorId": id})
 		return true

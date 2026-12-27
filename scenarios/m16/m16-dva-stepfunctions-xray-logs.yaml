@@ -1,0 +1,64 @@
+id: m16-dva-stepfunctions-xray-logs
+title: Instrument Payment Saga Workflow with X-Ray Group and Log Retention
+domain: Serverless
+difficulty: medium
+cert_tracks: [DVA-C02, SOA-C02]
+estimated_minutes: 15
+summary: Deploy payment-saga-sm Step Functions state machine, create X-Ray fault group payment-faults, and enforce 30-day log retention.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The payment saga service needs orchestration and observability before going live:
+  1. Deploy STANDARD Step Functions state machine `payment-saga-sm` under `PaymentSagaStatesRole`.
+  2. Create X-Ray group `payment-faults` filtering `fault = true`.
+  3. Set 30-day retention on log group `/aws/payments/saga-m16`.
+hints:
+  - Use `stepfunctions create-state-machine`, `xray create-group`, and `logs put-retention-policy`.
+setup_steps:
+  - id: role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: PaymentSagaStatesRole
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"states.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+    save: { role_arn: Arn }
+  - id: lg
+    type: aws.call
+    service: logs
+    action: CreateLogGroup
+    params: { logGroupName: /aws/payments/saga-m16 }
+solution_steps:
+  - id: sm
+    type: aws.call
+    service: states
+    action: CreateStateMachine
+    params:
+      name: payment-saga-sm
+      roleArn: "{{role_arn}}"
+      type: STANDARD
+      definition: '{"StartAt":"AuthorizePayment","States":{"AuthorizePayment":{"Type":"Pass","Result":{"authorized":true},"End":true}}}'
+  - id: grp
+    type: aws.call
+    service: xray
+    action: CreateGroup
+    params: { GroupName: payment-faults, FilterExpression: "fault = true" }
+  - id: ret
+    type: aws.call
+    service: logs
+    action: PutRetentionPolicy
+    params: { logGroupName: /aws/payments/saga-m16, retentionInDays: 30 }
+checks:
+  - id: sm_ok
+    label: Step Functions state machine payment-saga-sm exists
+    type: aws_resource_assert
+    params: { kind: state_machine, name: payment-saga-sm }
+  - id: xr_ok
+    label: X-Ray group payment-faults exists
+    type: aws_resource_assert
+    params: { kind: xray_group, name: payment-faults }
+  - id: ret_ok
+    label: Log group /aws/payments/saga-m16 retention is 30 days
+    type: aws_resource_assert
+    params: { kind: log_group_retention, name: /aws/payments/saga-m16, retention_days: 30 }

@@ -6,7 +6,7 @@ import (
 )
 
 // CurrentSchemaVersion is the monotonic PRAGMA user_version targeted by this binary.
-const CurrentSchemaVersion = 8
+const CurrentSchemaVersion = 9
 
 var v1IndexStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_audit_events_session_acct_id ON audit_events(session_id, account_id, id DESC)`,
@@ -270,6 +270,13 @@ func runMigrations(sqldb *sql.DB) error {
 	if ver < 8 {
 		if err := migrateV7ToV8(sqldb); err != nil {
 			return fmt.Errorf("migrate v7->v8: %w", err)
+		}
+		ver = 8
+	}
+
+	if ver < 9 {
+		if err := migrateV8ToV9(sqldb); err != nil {
+			return fmt.Errorf("migrate v8->v9: %w", err)
 		}
 	}
 
@@ -608,6 +615,16 @@ func migrateV7ToV8(sqldb *sql.DB) error {
 	}
 	if _, err := sqldb.Exec(`PRAGMA user_version = 8;`); err != nil {
 		return fmt.Errorf("set user_version=8: %w", err)
+	}
+	return nil
+}
+
+func migrateV8ToV9(sqldb *sql.DB) error {
+	if err := addColumnIfMissing(sqldb, "exam_attempts", "variant", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("add exam_attempts.variant: %w", err)
+	}
+	if _, err := sqldb.Exec(`PRAGMA user_version = 9;`); err != nil {
+		return fmt.Errorf("set user_version=9: %w", err)
 	}
 	return nil
 }

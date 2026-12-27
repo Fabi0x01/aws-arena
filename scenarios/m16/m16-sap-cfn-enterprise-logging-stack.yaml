@@ -1,0 +1,40 @@
+id: m16-sap-cfn-enterprise-logging-stack
+title: Deploy Standardized Enterprise Logging Bucket via CloudFormation
+domain: Governance
+difficulty: easy
+cert_tracks: [SAP-C02, SOA-C02]
+estimated_minutes: 10
+summary: Deploy CloudFormation stack enterprise-logging-stack to provision S3 bucket arena-enterprise-logs-m16 declaratively.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  Enterprise landing-zone governance requires baseline logging buckets to be managed through AWS CloudFormation.
+  Create a stack named `enterprise-logging-stack` that provisions an `AWS::S3::Bucket` named `arena-enterprise-logs-m16`.
+hints:
+  - Run `cloudformation create-stack --stack-name enterprise-logging-stack --template-body ...`.
+  - Confirm stack status reaches `CREATE_COMPLETE`.
+setup_steps:
+  - id: tpl_check
+    type: aws.call
+    service: cloudformation
+    action: ValidateTemplate
+    params:
+      TemplateBody: '{"AWSTemplateFormatVersion":"2010-09-09","Resources":{"EnterpriseLogsBucket":{"Type":"AWS::S3::Bucket","Properties":{"BucketName":"arena-enterprise-logs-m16"}}}}'
+solution_steps:
+  - id: stack
+    type: aws.call
+    service: cloudformation
+    action: CreateStack
+    params:
+      StackName: enterprise-logging-stack
+      TemplateBody: '{"AWSTemplateFormatVersion":"2010-09-09","Resources":{"EnterpriseLogsBucket":{"Type":"AWS::S3::Bucket","Properties":{"BucketName":"arena-enterprise-logs-m16"}}}}'
+checks:
+  - id: stack_ok
+    label: CloudFormation stack enterprise-logging-stack is COMPLETE
+    type: aws_resource_assert
+    params: { kind: cfn_stack, name: enterprise-logging-stack, status: COMPLETE }
+  - id: bkt_ok
+    label: S3 bucket arena-enterprise-logs-m16 exists
+    type: aws_resource_assert
+    params: { kind: s3_bucket, name: arena-enterprise-logs-m16 }

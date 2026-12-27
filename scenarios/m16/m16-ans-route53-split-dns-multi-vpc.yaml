@@ -1,0 +1,59 @@
+id: m16-ans-route53-split-dns-multi-vpc
+title: Extend Private Hosted Zone DNS Resolution to Secondary Spoke VPC
+domain: Networking
+difficulty: medium
+cert_tracks: [ANS-C01, SAP-C02]
+estimated_minutes: 15
+summary: Associate the secondary spoke VPC with services.internal and publish the payments.services.internal A record.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The private hosted zone `services.internal` is currently attached only to the hub VPC (`10.214.0.0/16`) and has no record for the Payments microservice.
+  Associate the secondary spoke VPC (`10.215.0.0/16`) with `services.internal` and add an `A` record for `payments.services.internal.` pointing to `10.214.10.20`.
+hints:
+  - Run `route53 associate-vpc-with-hosted-zone` for the secondary VPC (`10.215.0.0/16`).
+  - Run `route53 change-resource-record-sets` (`UPSERT`) to add `payments.services.internal.` -> `10.214.10.20`.
+setup_steps:
+  - id: vpc1
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: 10.214.0.0/16 }
+    save: { vpc1_id: VpcId }
+  - id: vpc2
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: 10.215.0.0/16 }
+    save: { vpc2_id: VpcId }
+  - id: zone
+    type: aws.call
+    service: route53
+    action: CreateHostedZone
+    params: { Name: services.internal, PrivateZone: true, VPCId: "{{vpc1_id}}", VPCRegion: us-east-1, CallerReference: m16-split-dns }
+    save: { zone_id: Id }
+solution_steps:
+  - id: assoc
+    type: aws.call
+    service: route53
+    action: AssociateVPCWithHostedZone
+    params: { HostedZoneId: "{{zone_id}}", VPCId: "{{vpc2_id}}", VPCRegion: us-east-1 }
+  - id: rec
+    type: aws.call
+    service: route53
+    action: ChangeResourceRecordSets
+    params: { HostedZoneId: "{{zone_id}}", ChangeAction: UPSERT, Name: payments.services.internal., Type: A, TTL: 300, Value: 10.214.10.20 }
+checks:
+  - id: assoc_ok
+    label: Secondary VPC associated with services.internal PHZ
+    type: aws_resource_assert
+    params: { kind: route53_vpc_assoc, hosted_zone_id: "{{zone_id}}", vpc_id: "{{vpc2_id}}" }
+  - id: rec_ok
+    label: Route 53 A record payments.services.internal points to 10.214.10.20
+    type: aws_resource_assert
+    params: { kind: route53_record, hosted_zone_id: "{{zone_id}}", name: payments.services.internal, record_type: A, value: 10.214.10.20 }
+  - id: dns_ok
+    label: payments.services.internal resolves inside secondary VPC
+    type: dns_resolve_assert
+    params: { hostname: payments.services.internal, vpc_id: "{{vpc2_id}}" }

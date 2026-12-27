@@ -34,12 +34,17 @@ function formatMMSS(sec: number): string {
   return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
 }
 
+function formatVariantLabel(variant?: number): string {
+  return variant && variant > 0 ? `Exam ${variant}` : "Mixed";
+}
+
 export function ExamSimulatorPanel({ onLaunchScenario }: ExamSimulatorPanelProps) {
   const [tracks, setTracks] = useState<TrackExamInfo[]>([]);
   const [attempts, setAttempts] = useState<ExamAttemptSummary[]>([]);
   const [track, setTrack] = useState("SAA-C03");
+  const [variant, setVariant] = useState<number>(1);
   const [mode, setMode] = useState<"timed" | "practice">("timed");
-  const [questionCount, setQuestionCount] = useState("6");
+  const [questionCount, setQuestionCount] = useState("12");
   const [timeLimit, setTimeLimit] = useState("15");
 
   const [activeExam, setActiveExam] = useState<ExamDetailResponse | null>(null);
@@ -131,8 +136,9 @@ export function ExamSimulatorPanel({ onLaunchScenario }: ExamSimulatorPanelProps
     try {
       const resp = await startExam({
         track,
+        variant: track === "All" ? 0 : variant,
         mode,
-        question_count: Number(questionCount) || 6,
+        question_count: Number(questionCount) || 12,
         time_limit_minutes: Number(timeLimit) || 15,
       });
       setActiveExam(resp);
@@ -186,7 +192,7 @@ export function ExamSimulatorPanel({ onLaunchScenario }: ExamSimulatorPanelProps
           header={
             <Header
               variant="h2"
-              description={`${activeExam.attempt.track} · ${activeExam.attempt.mode === "timed" ? "Timed Exam" : "Practice Mode"} · Answered ${answeredCount}/${qs.length}`}
+              description={`${activeExam.attempt.track} · ${formatVariantLabel(activeExam.attempt.variant)} · ${activeExam.attempt.mode === "timed" ? "Timed Exam" : "Practice Mode"} · Answered ${answeredCount}/${qs.length}`}
               actions={
                 <SpaceBetween direction="horizontal" size="s">
                   {activeExam.attempt.mode === "timed" && (
@@ -260,7 +266,7 @@ export function ExamSimulatorPanel({ onLaunchScenario }: ExamSimulatorPanelProps
           type={att.passed ? "success" : "warning"}
           header={att.passed ? `PASSED — ${att.score_percent}% (${att.correct_count}/${att.total_count})` : `NEEDS REVIEW — ${att.score_percent}% (${att.correct_count}/${att.total_count})`}
         >
-          Track: {att.track} · Required passing threshold: {att.passing_percent}% · Review explanations and jump into hands-on labs for missed domains below.
+          Track: {att.track} ({formatVariantLabel(att.variant)}) · Required passing threshold: {att.passing_percent}% · Review explanations and jump into hands-on labs for missed domains below.
         </Alert>
 
         <Container
@@ -339,6 +345,24 @@ export function ExamSimulatorPanel({ onLaunchScenario }: ExamSimulatorPanelProps
     );
   }
 
+  const selectedTrackInfo = tracks.find((t) => t.code === track);
+  const variantOptions =
+    track === "All"
+      ? [{ label: "All Variants (Mixed)", value: "0" }]
+      : [
+          ...(selectedTrackInfo?.variants && selectedTrackInfo.variants.length > 0
+            ? selectedTrackInfo.variants.map((v) => ({
+                label: `${v.name} (${v.question_count} Qs)`,
+                value: String(v.variant),
+              }))
+            : [1, 2, 3, 4].map((v) => ({ label: `Exam ${v} (12 Qs)`, value: String(v) }))),
+          { label: "All Variants (Mixed)", value: "0" },
+        ];
+  const activeVariantLabel =
+    variantOptions.find((o) => o.value === String(track === "All" ? 0 : variant))?.label ??
+    formatVariantLabel(track === "All" ? 0 : variant);
+  const countChoices = track === "All" || variant === 0 ? ["6", "12", "24", "48"] : ["6", "12"];
+
   return (
     <SpaceBetween size="m">
       {errMsg && <Alert type="error" dismissible onDismiss={() => setErrMsg(null)}>{errMsg}</Alert>}
@@ -346,7 +370,7 @@ export function ExamSimulatorPanel({ onLaunchScenario }: ExamSimulatorPanelProps
         header={
           <Header
             variant="h2"
-            description="Server-graded certification practice exams — answers are withheld until submission"
+            description="Server-graded certification practice exams — 4 distinct variants per certification, answers withheld until submission"
             actions={
               <Button variant="primary" loading={busy} onClick={handleStart}>
                 Start Exam
@@ -357,15 +381,38 @@ export function ExamSimulatorPanel({ onLaunchScenario }: ExamSimulatorPanelProps
           </Header>
         }
       >
-        <ColumnLayout columns={4}>
+        <ColumnLayout columns={5}>
           <FormField label="Certification Track">
             <Select
               selectedOption={{ label: track, value: track }}
-              onChange={({ detail }) => setTrack(detail.selectedOption.value || "SAA-C03")}
+              onChange={({ detail }) => {
+                const next = detail.selectedOption.value || "SAA-C03";
+                setTrack(next);
+                if (next === "All") {
+                  setVariant(0);
+                } else {
+                  setVariant(1);
+                  setQuestionCount("12");
+                }
+              }}
               options={[
                 { label: "All Tracks (Mixed)", value: "All" },
                 ...tracks.map((t) => ({ label: `${t.code} (${t.question_count} Qs)`, value: t.code })),
               ]}
+            />
+          </FormField>
+          <FormField label="Exam Variant">
+            <Select
+              disabled={track === "All"}
+              selectedOption={{ label: activeVariantLabel, value: String(track === "All" ? 0 : variant) }}
+              onChange={({ detail }) => {
+                const nextV = Number(detail.selectedOption.value ?? 1);
+                setVariant(nextV);
+                if (nextV > 0 && Number(questionCount) > 12) {
+                  setQuestionCount("12");
+                }
+              }}
+              options={variantOptions}
             />
           </FormField>
           <FormField label="Mode">
@@ -381,8 +428,8 @@ export function ExamSimulatorPanel({ onLaunchScenario }: ExamSimulatorPanelProps
           <FormField label="Questions">
             <Select
               selectedOption={{ label: questionCount, value: questionCount }}
-              onChange={({ detail }) => setQuestionCount(detail.selectedOption.value || "6")}
-              options={["6", "12", "24"].map((v) => ({ label: v, value: v }))}
+              onChange={({ detail }) => setQuestionCount(detail.selectedOption.value || "12")}
+              options={countChoices.map((v) => ({ label: v, value: v }))}
             />
           </FormField>
           <FormField label="Time Limit (minutes)">
@@ -400,6 +447,7 @@ export function ExamSimulatorPanel({ onLaunchScenario }: ExamSimulatorPanelProps
         empty="No exam attempts yet. Start your first mock exam above."
         columnDefinitions={[
           { id: "track", header: "Track", cell: (a) => a.track },
+          { id: "variant", header: "Variant", cell: (a) => formatVariantLabel(a.variant) },
           { id: "mode", header: "Mode", cell: (a) => a.mode },
           { id: "status", header: "Status", cell: (a) => (
             <StatusIndicator type={a.status === "submitted" ? (a.passed ? "success" : "warning") : "in-progress"}>

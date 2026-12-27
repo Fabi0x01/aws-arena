@@ -117,11 +117,11 @@ checks:
 
 ## Validation & 5-Stage Live Prove-Out
 
-1. **Static validation** (schema, Capability Registry, check types, and HCL allowlist):
+1. **Static validation** (schema, Capability Registry, check types, 80 scenarios / ≥ 20 per track, and HCL allowlist):
    ```bash
-   cd backend && go test ./internal/arena -run TestAllCuratedScenariosValid62
+   cd backend && go test ./internal/arena -run TestAllCuratedScenariosValid
    ```
-2. **5-stage Live Prove-Out** (runs in an ephemeral session via **AI Scenario Studio** or `POST /api/arena/studio/proveout`):
+2. **5-stage Live Prove-Out** (runs in an ephemeral session via `POST /api/arena/studio/proveout`):
    - `ValidStatic` — YAML schema, Capability Registry, and HCL allowlist pass.
    - `SetupOK` — `setup_steps` (or `terraform_hcl`) execute cleanly.
    - `BrokenVerified` — Initial checks fail as expected (at least one `FAIL`).

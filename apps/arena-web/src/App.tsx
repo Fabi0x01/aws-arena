@@ -4,11 +4,13 @@ import Badge from "@cloudscape-design/components/badge";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import Checkbox from "@cloudscape-design/components/checkbox";
+import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
 import Modal from "@cloudscape-design/components/modal";
+import ProgressBar from "@cloudscape-design/components/progress-bar";
 import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
@@ -33,12 +35,27 @@ import {
 import { ScenarioCard } from "./components/ScenarioCard";
 import { ActiveSessionView } from "./components/ActiveSessionView";
 import { BootLogStream } from "./components/BootLogStream";
-import { AIStudioPanel } from "./components/AIStudioPanel";
 import { StudyGuidesPanel } from "./components/StudyGuidesPanel";
 import { ExamSimulatorPanel } from "./components/ExamSimulatorPanel";
 import { ScenarioPacksPanel } from "./components/ScenarioPacksPanel";
 
-const CERT_TRACKS = ["All", "SAA-C03", "SOA-C02", "DVA-C02", "SAP-C02", "SCS-C02", "ANS-C01"];
+interface CertMeta {
+  code: string;
+  title: string;
+  level: string;
+  focus: string;
+}
+
+const CERT_METADATA: CertMeta[] = [
+  { code: "SAA-C03", title: "Solutions Architect – Associate", level: "Associate", focus: "VPC networking, storage tiers, high availability, decoupling, and cost optimization." },
+  { code: "SOA-C02", title: "SysOps Administrator – Associate", level: "Associate", focus: "CloudWatch observability, SSM operations, CloudFormation, backups, and patching." },
+  { code: "DVA-C02", title: "Developer – Associate", level: "Associate", focus: "Lambda, API Gateway, DynamoDB, Step Functions, X-Ray, and CI/CD pipelines." },
+  { code: "SAP-C02", title: "Solutions Architect – Professional", level: "Professional", focus: "Multi-account Organizations, Control Tower, TGW, hybrid migration, and enterprise DR." },
+  { code: "SCS-C02", title: "Security – Specialty", level: "Specialty", focus: "IAM/SCP boundaries, KMS encryption, CloudTrail, GuardDuty, Config, and WAFv2." },
+  { code: "ANS-C01", title: "Advanced Networking – Specialty", level: "Specialty", focus: "Transit Gateway, peering, NACLs/SGs, PrivateLink, Route 53 DNS, and edge security." },
+];
+
+const CERT_TRACKS = ["All", ...CERT_METADATA.map((c) => c.code)];
 
 export default function App() {
   const [scenarios, setScenarios] = useState<ScenarioSummary[]>([]);
@@ -67,7 +84,7 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState("bank");
   const [search, setSearch] = useState("");
-  const [selectedTrack, setSelectedTrack] = useState("All");
+  const [selectedTrack, setSelectedTrack] = useState<string | null>(null);
   const [domainFilter, setDomainFilter] = useState("All");
   const [diffFilter, setDiffFilter] = useState("All");
   const [statusFilter, setStatusFilter] = useState("All");
@@ -129,7 +146,24 @@ export default function App() {
     [scenarios],
   );
 
+  const trackStats = useMemo(() => {
+    const map: Record<string, { total: number; solved: number }> = {};
+    for (const meta of CERT_METADATA) {
+      map[meta.code] = { total: 0, solved: 0 };
+    }
+    for (const sc of scenarios) {
+      const isSolved = solvedSet.has(sc.id);
+      for (const tr of sc.cert_tracks ?? []) {
+        if (!map[tr]) continue;
+        map[tr].total++;
+        if (isSolved) map[tr].solved++;
+      }
+    }
+    return map;
+  }, [scenarios, solvedSet]);
+
   const filtered = useMemo(() => {
+    if (selectedTrack === null) return [];
     const q = search.trim().toLowerCase();
     return scenarios.filter((sc) => {
       if (selectedTrack !== "All" && !(sc.cert_tracks ?? []).includes(selectedTrack)) return false;
@@ -465,89 +499,148 @@ export default function App() {
                       />
                     </Container>
 
-                    <Container
-                      header={
-                        <Header
-                          variant="h2"
-                          counter={`(${filtered.length}/${scenarios.length})`}
-                          description={`Progress: ${solvedIds.length} solved`}
-                        >
-                          Filter Scenarios
-                        </Header>
-                      }
-                    >
-                      <SpaceBetween size="s">
-                        <SpaceBetween direction="horizontal" size="xs">
-                          {CERT_TRACKS.map((track) => (
-                            <Button
-                              key={track}
-                              variant={selectedTrack === track ? "primary" : "normal"}
-                              onClick={() => setSelectedTrack(track)}
-                            >
-                              {track}
-                            </Button>
-                          ))}
-                        </SpaceBetween>
-                        <SpaceBetween direction="horizontal" size="s">
-                          <Input
-                            value={search}
-                            onChange={({ detail }) => setSearch(detail.value)}
-                            placeholder="Search title, service, track..."
-                          />
-                          <Select
-                            selectedOption={{ label: domainFilter, value: domainFilter }}
-                            onChange={({ detail }) => setDomainFilter(detail.selectedOption.value || "All")}
-                            options={domains.map((d) => ({ label: d, value: d }))}
-                            ariaLabel="Domain filter"
-                          />
-                          <Select
-                            selectedOption={{ label: diffFilter, value: diffFilter }}
-                            onChange={({ detail }) => setDiffFilter(detail.selectedOption.value || "All")}
-                            options={["All", "easy", "medium", "hard"].map((d) => ({ label: d, value: d }))}
-                            ariaLabel="Difficulty filter"
-                          />
-                          <Select
-                            selectedOption={{ label: statusFilter, value: statusFilter }}
-                            onChange={({ detail }) => setStatusFilter(detail.selectedOption.value || "All")}
-                            options={["All", "Solved", "Unsolved"].map((s) => ({ label: s, value: s }))}
-                            ariaLabel="Status filter"
-                          />
-                        </SpaceBetween>
-                      </SpaceBetween>
-                    </Container>
-
-                    {filtered.length === 0 ? (
-                      <Box textAlign="center" color="text-body-secondary">
-                        No scenarios match the current filters.
-                      </Box>
+                    {selectedTrack === null ? (
+                      <Container
+                        header={
+                          <Header
+                            variant="h2"
+                            counter={`(${scenarios.length} labs)`}
+                            description="Choose a certification track to focus on its curated hands-on troubleshooting labs."
+                            actions={
+                              <Button onClick={() => setSelectedTrack("All")}>
+                                Browse All Labs
+                              </Button>
+                            }
+                          >
+                            Select a Certification Track
+                          </Header>
+                        }
+                      >
+                        <ColumnLayout columns={3}>
+                          {CERT_METADATA.map((meta) => {
+                            const st = trackStats[meta.code] ?? { total: 0, solved: 0 };
+                            const pct = st.total > 0 ? Math.round((st.solved / st.total) * 100) : 0;
+                            return (
+                              <Container
+                                key={meta.code}
+                                header={
+                                  <Header
+                                    variant="h3"
+                                    actions={
+                                      <Badge color={meta.level === "Professional" ? "red" : meta.level === "Specialty" ? "blue" : "green"}>
+                                        {meta.level}
+                                      </Badge>
+                                    }
+                                  >
+                                    {meta.code}
+                                  </Header>
+                                }
+                              >
+                                <SpaceBetween size="s">
+                                  <Box fontWeight="bold">{meta.title}</Box>
+                                  <Box variant="small" color="text-body-secondary">
+                                    {meta.focus}
+                                  </Box>
+                                  <ProgressBar
+                                    value={pct}
+                                    additionalInfo={`${st.solved} / ${st.total} solved`}
+                                    description={`${st.total} hands-on labs`}
+                                  />
+                                  <Button
+                                    variant="primary"
+                                    onClick={() => {
+                                      setSelectedTrack(meta.code);
+                                      setDomainFilter("All");
+                                      setDiffFilter("All");
+                                      setStatusFilter("All");
+                                      setSearch("");
+                                    }}
+                                  >
+                                    Select {meta.code}
+                                  </Button>
+                                </SpaceBetween>
+                              </Container>
+                            );
+                          })}
+                        </ColumnLayout>
+                      </Container>
                     ) : (
-                      filtered.map((sc) => (
-                        <ScenarioCard
-                          key={sc.id}
-                          scenario={sc}
-                          solved={solvedSet.has(sc.id)}
-                          launching={launching}
-                          onStart={handleStart}
-                          onDelete={handleDeleteCustom}
-                        />
-                      ))
+                      <>
+                        <Container
+                          header={
+                            <Header
+                              variant="h2"
+                              counter={`(${filtered.length}/${scenarios.length})`}
+                              description={`Track: ${selectedTrack === "All" ? "All Certifications" : selectedTrack} · Progress: ${solvedIds.length} solved`}
+                              actions={
+                                <Button onClick={() => setSelectedTrack(null)}>
+                                  All Certifications
+                                </Button>
+                              }
+                            >
+                              Filter Scenarios
+                            </Header>
+                          }
+                        >
+                          <SpaceBetween size="s">
+                            <SpaceBetween direction="horizontal" size="xs">
+                              {CERT_TRACKS.map((track) => (
+                                <Button
+                                  key={track}
+                                  variant={selectedTrack === track ? "primary" : "normal"}
+                                  onClick={() => setSelectedTrack(track)}
+                                >
+                                  {track}
+                                </Button>
+                              ))}
+                            </SpaceBetween>
+                            <SpaceBetween direction="horizontal" size="s">
+                              <Input
+                                value={search}
+                                onChange={({ detail }) => setSearch(detail.value)}
+                                placeholder="Search title, service, track..."
+                              />
+                              <Select
+                                selectedOption={{ label: domainFilter, value: domainFilter }}
+                                onChange={({ detail }) => setDomainFilter(detail.selectedOption.value || "All")}
+                                options={domains.map((d) => ({ label: d, value: d }))}
+                                ariaLabel="Domain filter"
+                              />
+                              <Select
+                                selectedOption={{ label: diffFilter, value: diffFilter }}
+                                onChange={({ detail }) => setDiffFilter(detail.selectedOption.value || "All")}
+                                options={["All", "easy", "medium", "hard"].map((d) => ({ label: d, value: d }))}
+                                ariaLabel="Difficulty filter"
+                              />
+                              <Select
+                                selectedOption={{ label: statusFilter, value: statusFilter }}
+                                onChange={({ detail }) => setStatusFilter(detail.selectedOption.value || "All")}
+                                options={["All", "Solved", "Unsolved"].map((s) => ({ label: s, value: s }))}
+                                ariaLabel="Status filter"
+                              />
+                            </SpaceBetween>
+                          </SpaceBetween>
+                        </Container>
+
+                        {filtered.length === 0 ? (
+                          <Box textAlign="center" color="text-body-secondary">
+                            No scenarios match the current filters.
+                          </Box>
+                        ) : (
+                          filtered.map((sc) => (
+                            <ScenarioCard
+                              key={sc.id}
+                              scenario={sc}
+                              solved={solvedSet.has(sc.id)}
+                              launching={launching}
+                              onStart={handleStart}
+                              onDelete={handleDeleteCustom}
+                            />
+                          ))
+                        )}
+                      </>
                     )}
                   </SpaceBetween>
-                ),
-              },
-              {
-                id: "studio",
-                label: "AI Scenario Studio",
-                content: (
-                  <AIStudioPanel
-                    onSaved={async () => {
-                      await reloadScenarios();
-                    }}
-                    onLaunch={async (id) => {
-                      setActiveTab("bank");
-                      await handleStart(id);
-                    }}
-                  />
                 ),
               },
               {
