@@ -74,7 +74,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
       - name: Build vpc-router
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: runtime/vpc-router/Dockerfile
@@ -83,7 +83,7 @@ jobs:
           cache-from: type=gha,scope=vpc-router
           cache-to: type=gha,scope=vpc-router,mode=max
       - name: Build lambda-runtime
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: runtime/lambda-runtime
           tags: aws-arena/lambda-runtime:ci
@@ -91,7 +91,7 @@ jobs:
           cache-from: type=gha,scope=lambda-runtime
           cache-to: type=gha,scope=lambda-runtime,mode=max
       - name: Build core
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
