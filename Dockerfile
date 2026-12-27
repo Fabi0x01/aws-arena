@@ -23,7 +23,7 @@ COPY backend/ ./
 RUN CGO_ENABLED=0 go build -o /out/aws-arena ./cmd/aws-arena
 
 # Stage 4: minimal runtime image
-FROM alpine:3.23
+FROM alpine:3.25
 ARG TARGETARCH
 RUN apk add --no-cache ca-certificates docker-cli curl git \
  && case "${TARGETARCH}" in \
