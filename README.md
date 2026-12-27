@@ -9,6 +9,34 @@ Independent, local-first, open-source cloud simulation platform, Cloudscape Web 
 
 > **Independence, Trademark & Icon Assets Disclaimer:** AWS Arena is an independent open-source study and local simulation tool. It is **not** affiliated with, sponsored by, or endorsed by Amazon Web Services, Inc. "AWS" and AWS service names are trademarks of Amazon.com, Inc. or its affiliates. The console UI uses the Apache 2.0-licensed [Cloudscape Design System](https://cloudscape.design/). Official AWS Architecture Icons (`Icon-package_07312026`, sanitized via `scripts/sync-aws-icons.mjs`) are embedded in `apps/console-web/src/icons/aws-official/` and are **not** MIT-licensed; they remain subject to AWS Architecture Icons / Trademark Guidelines (see [NOTICE](./NOTICE)). Built-in Apache 2.0/MIT geometric SVG fallbacks exist in `ServiceIcons.tsx` and `ResourceIcons.tsx`.
 
+## Why AWS Arena?
+
+Studying for AWS certifications and debugging real-world IAM/VPC failures usually means choosing between cloud bills, 1-hour timed sandboxes, or permissive mocks that accept broken policies and unreachable subnets. AWS Arena runs entirely on your machine with:
+
+- **Zero cloud bills & no session timers** — plus Persistent Sandboxes and state Snapshots.
+- **Strict IAM & realistic networking** — an 8-step IAM/SCP/RCP evaluation chain and real `nftables` Security Groups/NACLs, Transit Gateway routing, `dnsmasq` private DNS, and `kind` EKS clusters.
+- **Full Web Console & structured mastery** — an 80-page Cloudscape Console paired with 62 broken-infrastructure labs, Study Guides, FSRS-4.5 flashcards, and server-graded mock exams.
+
+| Capability | AWS Arena | Floci (standalone) | LocalStack (Community / Pro) | AWS Cloud / Skill Builder |
+| --- | --- | --- | --- | --- |
+| Cost & time limits | Free, local, no timers | Free, local, no timers | Community limited / Pro paid | Usage-billed / timed labs |
+| Web Console | 80-page Cloudscape Console + CloudShell | None | Web UI (Pro/Cloud) | Official AWS Console |
+| IAM / SCP / RCP enforcement | 8-step chain + `iam:PassRole` + CloudTrail | Basic / opt-in | Pro for full enforcement | Official AWS IAM |
+| Real VPC / EC2 / EKS / RDS | `nftables`, EC2, Lambda RIE, ECS, `kind` EKS, RDS/Valkey | Wire-protocol services | Container runtimes (Pro) | Official AWS infra |
+| Hands-on labs & mock exams | 62 labs, FSRS-4.5, 6 guides, 72-Q simulator | None | None | Separate paid courses |
+
+## Screenshots
+
+| Cloudscape Web Console | Interactive VPC Resource Map |
+| --- | --- |
+| ![Cloudscape Web Console Home showing dark top navigation, region and account switchers, and modular Home Board widgets](./docs/assets/console-home.png) | ![Interactive 4-column VPC Resource Map displaying VPC, subnets, route tables, and Internet Gateway](./docs/assets/console-vpc-map.png) |
+| *80 AWS service pages, dark top bar, region/account switcher, and modular Home Board.* | *Live VPC, public/private subnets, route tables, and Internet Gateway topology.* |
+
+| Arena Portal & Active Lab | Timed Exam Simulator |
+| --- | --- |
+| ![AWS Arena Portal showing an active networking lab with Incident Briefing, Console URL, CLI environment, and deterministic checks](./docs/assets/arena-portal.png) | ![Timed Certification Exam Simulator showing progress bar, countdown timer, domain badge, and multiple-choice options](./docs/assets/arena-exam-simulator.png) |
+| *62 curated certification labs with Briefing, CLI env, and deterministic checks.* | *Server-graded questions, countdown timer, and domain score breakdown.* |
+
 ## Platform Snapshot
 
 | Metric | Count |
@@ -34,15 +62,21 @@ Independent, local-first, open-source cloud simulation platform, Cloudscape Web 
 
 ## Quickstart
 
+**Prerequisites:** Only **Docker** is required (~8 GB RAM recommended, ~5–8 GB free disk space; 12–16 GB RAM for EKS `kind` or OpenSearch labs). AWS CLI v2, `kubectl`, and Terraform/OpenTofu are optional.
+
 ```bash
+git clone https://github.com/Fabi0x01/aws-arena.git
+cd aws-arena
+
 ./setup.sh --check      # audit Docker, AWS CLI, kubectl, and Terraform/OpenTofu
 ./setup.sh              # build images locally & start aws-arena-core on 127.0.0.1
-./setup.sh --prebuilt   # pull prebuilt multi-arch images from GHCR instead of building
 ./setup.sh --status     # inspect container & session resource counts
-./setup.sh --stop       # stop active session (pauses persistent sandboxes) & remove core
+./setup.sh --stop       # stop/pause active session & remove core
 ```
 
-See [docs/quickstart.md](./docs/quickstart.md) for the complete study workflow, CLI setup, Terraform usage, and Scenario Pack format.
+> **Prebuilt images:** Once a `v*` release tag is published to GHCR, run `./setup.sh --prebuilt` to pull multi-arch images instead of building locally.
+
+See [docs/quickstart.md](./docs/quickstart.md) for HTTPS/local CA trust, Terraform usage, the certification study loop, and troubleshooting (including macOS port `5000` conflicts and `*.localhost` DNS).
 
 - **Arena Portal, Study Guides, Exam Simulator & AI Studio:** `http://localhost:8080`
 - **Cloud Console (per session):** `http://<session-id>.console.localhost:8080`
@@ -59,7 +93,7 @@ flowchart TB
         Portal[":8080 / :8443 TLS<br/>Arena Portal · Cloudscape Console · Edge Ingress"]
         Gateway[":4566 / :4567 TLS<br/>AWS API Gateway (SigV4 + 8-step IAM/SCP/RCP)"]
         GoCP["Go-Authoritative Control Plane (67 services)<br/>SQLite WAL · CloudTrail · Event Broker"]
-        Internal[":4568 Internal · :4569 IMDSv2 · :5000 ECR"]
+        Internal[":4568 Internal · :4569 IMDSv2 · :5000 ECR<br/>:1025 SMTP · :1883 MQTT"]
     end
     Floci["floci/floci:2.7.0 (28 services)<br/>+ optional floci-duck:1.2.0"]
     Docker["Per-Session Docker / Linux Data Plane<br/>vpc-router (nftables/dnsmasq) · EC2 · Lambda RIE · ECS · EKS kind · RDS/Valkey/OS"]
@@ -77,19 +111,29 @@ Full architecture and per-service fidelity matrix: [docs/architecture.md](./docs
 
 ## Security Model
 
-See [SECURITY.md](./SECURITY.md). `aws-arena` defaults to `ARENA_BIND_ADDR=127.0.0.1` natively, and `setup.sh` publishes all Docker host ports strictly on `127.0.0.1`. **Never expose AWS Arena to the public internet.**
+See [SECURITY.md](./SECURITY.md). `aws-arena` defaults to `ARENA_BIND_ADDR=127.0.0.1` natively across all listeners (including SMTP `:1025` and MQTT `:1883`), and `setup.sh` publishes Docker host ports strictly on `127.0.0.1`. **Never expose AWS Arena to the public internet.**
 
 ## Verification Suites
 
 ```bash
+# Offline checks (unit, race, UI parity & builds)
 cd backend && go vet ./... && go test -count=1 -race ./...
 bash scripts/verify-ui-parity.sh   # Console static parity, tsc, vitest, production build
+./scripts/verify-b7.sh             # Console UI parity + Go build & unit tests
+
+# Live E2E checks (require running aws-arena-core; reset active session)
 ./scripts/verify-terraform.sh      # hashicorp/aws init -> apply -> plan (0 drift) -> destroy
-./scripts/verify-b7.sh             # Backend parity suites (verify-b1..b7.sh)
 ./scripts/verify-m15.sh            # 62 scenarios Live Prove-Out, Study/FSRS, Exams, Packs
 ./scripts/verify-m20.sh            # High-impact services E2E (verify-m1..m20.sh)
 ```
 
+## Documentation
+
+- [docs/quickstart.md](./docs/quickstart.md) — Prerequisites, setup, HTTPS/CA trust, Terraform, Study Loop, Troubleshooting
+- [docs/architecture.md](./docs/architecture.md) — System topology, 107-service fidelity matrix, ports & boundaries
+- [docs/configuration.md](./docs/configuration.md) — `setup.sh` flags, `ARENA_*` env vars, optional images, Bedrock proxy, `doctor`
+- [docs/scenarios.md](./docs/scenarios.md) — Scenario YAML schema, check types, Live Prove-Out, `aws-arena/pack/v1` packs
+
 ## Contributing & License
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md), [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md), [CHANGELOG.md](./CHANGELOG.md), [LICENSE](./LICENSE), and [NOTICE](./NOTICE).
+See [CONTRIBUTING.md](./CONTRIBUTING.md), [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md), [SECURITY.md](./SECURITY.md), [CHANGELOG.md](./CHANGELOG.md), [LICENSE](./LICENSE), and [NOTICE](./NOTICE).

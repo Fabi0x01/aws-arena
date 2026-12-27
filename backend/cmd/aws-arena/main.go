@@ -182,6 +182,8 @@ func main() {
 		return
 	}
 
+	bindHost := envOr("ARENA_BIND_ADDR", "127.0.0.1")
+
 	dbPath := envOr("ARENA_DB_PATH", "./data/aws_arena.db")
 	store, err := db.Open(dbPath)
 	if err != nil {
@@ -1974,7 +1976,7 @@ func main() {
 			gw.ServeHTTP(httptest.NewRecorder(), req)
 		}
 	})
-	smtpAddr := envOr("ARENA_SMTP_ADDR", ":1025")
+	smtpAddr := resolveBindAddr(bindHost, envOr("ARENA_SMTP_ADDR", ":1025"))
 	if smtpSrv, err := sesInbox.StartSMTP(smtpAddr, func() string {
 		if sess := sm.Active(); sess != nil {
 			return sess.AccountID
@@ -2085,7 +2087,7 @@ func main() {
 	iotSvc = iot.NewService(store)
 	iotSvc.SetActiveSessionFunc(activeSessionID)
 	iotSvc.SetGateway(gw, seedCaller)
-	mqttAddr := envOr("ARENA_MQTT_ADDR", ":1883")
+	mqttAddr := resolveBindAddr(bindHost, envOr("ARENA_MQTT_ADDR", ":1883"))
 	if bound, err := iotSvc.Broker().Start(mqttAddr); err != nil {
 		log.Printf("iot mqtt broker warning (%s): %v", mqttAddr, err)
 	} else {
@@ -2938,7 +2940,6 @@ func main() {
 	internalMux.HandleFunc("/internal/ecs/credentials/", ecsSvc.HandleContainerCredentials)
 	internalMux.Handle("/", internalGW)
 
-	bindHost := envOr("ARENA_BIND_ADDR", "127.0.0.1")
 	gwAddr := resolveBindAddr(bindHost, ":4566")
 	tlsAddr := resolveBindAddr(bindHost, envOr("ARENA_TLS_ADDR", ":4567"))
 	tlsCAKeyPath := filepath.Join(tlsDir, "ca-key.pem")

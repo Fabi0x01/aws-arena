@@ -161,14 +161,23 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
 fi
 
 if [ "$YES" -eq 0 ]; then
-  read -r -p "[aws-arena] Build runtime images and start aws-arena-core on 127.0.0.1:8080, 4566, 4567, 5000 & 8443? [y/N] " ans
+  if [ "$PREBUILT" -eq 1 ]; then
+    prompt_msg="[aws-arena] Pull prebuilt runtime images and start aws-arena-core on 127.0.0.1:8080, 4566, 4567, 5000 & 8443? [y/N] "
+  else
+    prompt_msg="[aws-arena] Build runtime images and start aws-arena-core on 127.0.0.1:8080, 4566, 4567, 5000 & 8443? [y/N] "
+  fi
+  read -r -p "$prompt_msg" ans
   case "$ans" in
     y|Y|yes|YES) ;;
     *) echo "Aborted."; exit 0 ;;
   esac
 fi
 
-echo "[aws-arena] Building runtime images..."
+if [ "$PREBUILT" -eq 1 ]; then
+  echo "[aws-arena] Preparing runtime images..."
+else
+  echo "[aws-arena] Building runtime images..."
+fi
 docker image inspect floci/floci:2.7.0 >/dev/null 2>&1 || docker pull floci/floci:2.7.0
 docker image inspect floci/floci-duck:1.2.0 >/dev/null 2>&1 || docker pull floci/floci-duck:1.2.0 || echo "  [WARN] Could not pull floci/floci-duck:1.2.0 (Athena will run in mock mode)"
 if [ "$PREBUILT" -eq 1 ]; then

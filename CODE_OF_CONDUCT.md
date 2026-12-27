@@ -28,7 +28,7 @@ Project maintainers are responsible for clarifying and enforcing acceptable beha
 
 ## Enforcement
 
-Instances of abusive behavior may be reported privately to the repository maintainers via GitHub Issues or GitHub Security Advisories.
+Instances of abusive behavior may be reported privately by contacting the repository maintainer directly (see contact details on [@Fabi0x01](https://github.com/Fabi0x01)). Please do **not** open a public GitHub Issue for Code of Conduct reports.
 
 ## Attribution
 

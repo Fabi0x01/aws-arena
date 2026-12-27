@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report
+    url: https://github.com/Fabi0x01/aws-arena/security/advisories/new
+    about: Please report security issues privately via GitHub Security Advisories instead of opening a public issue.
+  - name: Quickstart & Troubleshooting Docs
+    url: https://github.com/Fabi0x01/aws-arena/blob/main/docs/quickstart.md
+    about: Setup instructions, HTTPS/CA trust, Terraform usage, and common troubleshooting steps.

@@ -67,12 +67,14 @@ On top of Floci, AWS Arena builds four layers:
 
 Source of truth: [`registry/capabilities.yaml`](../registry/capabilities.yaml) (**107 services**, **1,707 operations** — **1,704 `verified: true`**, **3 `verified: false`** in DynamoDB: `TransactWriteItems`, `TransactGetItems`, `ExecuteStatement`).
 
-### Tier 1 — Real Docker / Linux Data Plane (`12` `docker-dataplane` services + kernel/container runtimes)
+### Tier 1 — Real Docker / Linux Data Plane (`12` `docker-dataplane` services)
 
 | Category | Services | Backing Execution |
 | --- | --- | --- |
-| Networking & Compute | `ec2`, `vpc`, `vpce`, `ebs`, `lambda`, `ecs`, `eks` | `vpc-router` (`nftables`, `dnsmasq`, TGW L3), unprivileged AL2023/Ubuntu EC2 containers + IMDSv2 + SSM `xterm.js`, Go Lambda RIE warm pool (Python/Node/`bootstrap`), ECS `awsvpc` tasks, `kind` EKS clusters + IAM `TokenReview` |
-| Databases & Data Engines | `rds`, `rds-data`, `docdb`, `elasticache`, `memorydb`, `redshift`, `redshift-data` | On-demand `postgres:16-alpine` / `mysql` / `mariadb` and `valkey:7.2-alpine` containers attached to session VPCs with TCP proxies (plus `opensearchproject/opensearch:2.11.0` on-demand with in-memory fallback for `es`) |
+| Compute, Containers, Storage & Networking | `vpce`, `ebs`, `lambda`, `ecs`, `eks` | `vpc-router` (`nftables`, `dnsmasq`, VPCE routing), Docker-volume EBS with KMS metadata, Go Lambda RIE warm pool (Python/Node/`bootstrap`), ECS `awsvpc` tasks, `kind` EKS clusters + IAM `TokenReview` |
+| Databases & Data Engines | `rds`, `rds-data`, `docdb`, `elasticache`, `memorydb`, `redshift`, `redshift-data` | On-demand `postgres:16-alpine` / `mysql` / `mariadb`, `mongo:7`, and `valkey:7.2-alpine` / `memcached:1.6-alpine` containers attached to session VPCs with TCP proxies |
+
+> **Note:** Several Tier 3 (`go-authoritative`) control planes — notably `ec2`, `vpc`, `elbv2`, `elasticloadbalancing`, `autoscaling`, `ecr`, `route53`, `codecommit`, `codebuild`, `es`, `iot`, and `iotdata` — also back onto real Docker/Linux/protocol engines (`vpc-router` with `nftables`/`dnsmasq`, unprivileged AL2023/Ubuntu EC2 containers, OCI v2 registry, bare Git HTTP, optional OpenSearch container, and an embedded MQTT 3.1.1 broker).
 
 ### Tier 2 — Native Floci 2.7.0 Data Plane (`28` `emulator-native-dataplane` services)
 
@@ -80,14 +82,15 @@ Source of truth: [`registry/capabilities.yaml`](../registry/capabilities.yaml) (
 
 > **Note:** Several Tier 2 services are augmented with Go-authoritative overlays (e.g., ACM DNS validation, WAFv2 associations, EFS Mount Targets, SSM Run Command, API Gateway/CloudFront edge ingress bridge, KMS grant isolation).
 
-### Tier 3 — Go-Authoritative Governance, Protocol Engines & Stateful Control Plane (`67` `go-authoritative` services)
+### Tier 3 — Go-Authoritative Control Plane, Governance & Stateful Simulations (`67` `go-authoritative` services)
 
-- **Authoritative engines & orchestrators:** `iam`, `sts`, `organizations`, `controltower`, `sso`, `identitystore`, `sso-oidc`, `portal.sso`, `cognito-identity`, `route53` (`dnsmasq`), `route53resolver`, `elbv2`, `elasticloadbalancing`, `autoscaling`, `ecr` (OCI v2 registry `:5000`), `cloudformation` (resource provisioner, change sets, update/drift), `states` (Step Functions), `cloudtrail` (SQLite audit + S3 delivery), `verifiedpermissions` (`cedar-go`), `appsync` (`gqlparser` + `goja`), `codecommit` (bare Git HTTP), `codebuild` (container runner), `codedeploy`, `codepipeline`, `pipes`, `iot`, `iotdata` (MQTT broker), `glue`, `es` (OpenSearch on-demand container + fallback), `backup`, `config`, `guardduty`, `securityhub`, `dms`, `datasync`, `transfer`.
-- **Stateful SQLite control-plane simulations** *(CLI/API/Console/Terraform/IAM parity without dedicated external runtime engines)*: `neptune`, `kinesisanalyticsv2` (Managed Flink), `swf`, `servicecatalog`, `lakeformation`, `cloudhsmv2`, `billing`, `ce`, `budgets`, `cur`, `pricing`, `freetier`, `ram`, `resource-groups`, `tagging`, `account`, `accessanalyzer`, `network-firewall`, `globalaccelerator`, `appconfig`, `appconfigdata`, `servicediscovery` (Cloud Map), `acm-pca`, `elasticbeanstalk`, `batch`, `kafka` (MSK), `mq`.
+- **Go control planes orchestrating real Docker/Linux/protocol engines (12):** `ec2`, `vpc`, `elbv2`, `elasticloadbalancing`, `autoscaling`, `ecr` (OCI v2 registry `:5000`), `route53` (`dnsmasq`), `codecommit` (bare Git HTTP), `codebuild` (container runner), `es` (on-demand OpenSearch container + in-memory fallback), `iot`, `iotdata` (MQTT 3.1.1 broker `:1883`).
+- **Authoritative governance, orchestration & observability engines (28):** `iam`, `sts`, `organizations`, `controltower`, `sso`, `identitystore`, `sso-oidc`, `portal.sso`, `cognito-identity`, `route53resolver`, `cloudformation` (resource provisioner, change sets, update/drift), `states` (Step Functions), `cloudtrail` (SQLite audit + S3 delivery), `xray` (trace segments & service map), `verifiedpermissions` (`cedar-go`), `appsync` (`gqlparser` + `goja`), `codedeploy`, `codepipeline`, `pipes`, `glue`, `backup`, `config`, `guardduty`, `securityhub`, `dms`, `datasync`, `transfer`, `application-autoscaling`.
+- **Stateful SQLite control-plane simulations (27)** *(CLI/API/Console/Terraform/IAM parity without dedicated external runtime engines)*: `neptune`, `kinesisanalyticsv2` (Managed Flink), `swf`, `servicecatalog`, `lakeformation`, `cloudhsmv2`, `billing`, `ce`, `budgets`, `cur`, `pricing`, `freetier`, `ram`, `resource-groups`, `tagging`, `account`, `accessanalyzer`, `network-firewall`, `globalaccelerator`, `appconfig`, `appconfigdata`, `servicediscovery` (Cloud Map), `acm-pca`, `elasticbeanstalk`, `batch`, `kafka` (MSK), `mq`.
 
 ## Local Ports & Network Security Boundaries
 
-| Port | Purpose | Native Default Bind | Docker Compose / `setup.sh` |
+| Port | Purpose | Native Default Bind | `setup.sh` (Docker) |
 | --- | --- | --- | --- |
 | `8080` | Arena Portal, Cloudscape Console & Edge Ingress (`*.ingress.localhost`) | `127.0.0.1:8080` | `127.0.0.1:8080:8080` |
 | `8443` | Ingress HTTPS listener (local CA + ACM SNI) | `127.0.0.1:8443` | `127.0.0.1:8443:8443` |
@@ -96,5 +99,7 @@ Source of truth: [`registry/capabilities.yaml`](../registry/capabilities.yaml) (
 | `4568` | Internal VPC / EKS TokenReview / ECS Task Creds listener | `127.0.0.1:4568` | Internal `aws-arena-mgmt` only |
 | `4569` | IMDSv2 metadata service (`169.254.169.254` proxy target) | `127.0.0.1:4569` | Internal `aws-arena-mgmt` only |
 | `5000` | Embedded ECR OCI v2 registry | `127.0.0.1:5000` | `127.0.0.1:5000:5000` |
+| `1025` | SES SMTP inbox listener (`ARENA_SMTP_ADDR`) | `127.0.0.1:1025` | Internal `aws-arena-mgmt` only |
+| `1883` | IoT Core MQTT 3.1.1 broker (`ARENA_MQTT_ADDR`) | `127.0.0.1:1883` | Internal `aws-arena-mgmt` only |
 
-See [SECURITY.md](../SECURITY.md) for the complete local-only threat model, `ARENA_BIND_ADDR`, container hardening, and Terraform HCL sandbox allowlist.
+See [configuration.md](./configuration.md) for environment variables and optional container images, [scenarios.md](./scenarios.md) for the scenario YAML and pack format, and [SECURITY.md](../SECURITY.md) for the complete local-only threat model, `ARENA_BIND_ADDR`, container hardening, and Terraform HCL sandbox allowlist.
