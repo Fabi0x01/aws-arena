@@ -15,7 +15,7 @@ COPY apps/arena-web/ ./
 RUN npm run build
 
 # Stage 3: compile Go control plane (pure Go, CGO-free)
-FROM golang:1.26-alpine AS go-build
+FROM golang:1.27-alpine AS go-build
 WORKDIR /src
 COPY backend/go.mod backend/go.sum ./
 RUN go mod download
