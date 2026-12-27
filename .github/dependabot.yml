@@ -10,11 +10,47 @@ updates:
     open-pull-requests-limit: 5
     schedule:
       interval: "weekly"
+    groups:
+      react:
+        patterns:
+          - "react"
+          - "react-dom"
+          - "@types/react"
+          - "@types/react-dom"
+      vite-and-testing:
+        patterns:
+          - "vite"
+          - "@vitejs/*"
+          - "vitest"
+          - "@vitest/*"
+          - "@testing-library/*"
+          - "jsdom"
+      cloudscape:
+        patterns:
+          - "@cloudscape-design/*"
   - package-ecosystem: "npm"
     directory: "/apps/console-web"
     open-pull-requests-limit: 5
     schedule:
       interval: "weekly"
+    groups:
+      react:
+        patterns:
+          - "react"
+          - "react-dom"
+          - "@types/react"
+          - "@types/react-dom"
+      vite-and-testing:
+        patterns:
+          - "vite"
+          - "@vitejs/*"
+          - "vitest"
+          - "@vitest/*"
+          - "@testing-library/*"
+          - "jsdom"
+      cloudscape:
+        patterns:
+          - "@cloudscape-design/*"
   - package-ecosystem: "docker"
     directory: "/"
     open-pull-requests-limit: 5
@@ -25,3 +61,7 @@ updates:
     open-pull-requests-limit: 5
     schedule:
       interval: "weekly"
+    groups:
+      actions:
+        patterns:
+          - "*"
