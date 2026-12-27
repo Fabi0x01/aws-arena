@@ -4,7 +4,9 @@ All notable changes to AWS Arena are documented in this file. The format follows
 
 ## [Unreleased]
 
-Open-source release candidate encompassing the full AWS Arena platform.
+## [1.0.0] - 2026-12-27
+
+First tagged release of AWS Arena.
 
 ### Added
 - **Platform Scale:** **107 registered services** in `registry/capabilities.yaml`, **1,701 implemented API operations** (`1,704` unique total after removing 3 duplicate ECR lifecycle entries), and **80 Cloudscape Web Console service pages** (plus modular Home Board, IAM Identity Center Access Portal, and Unified Settings).
@@ -19,12 +21,16 @@ Open-source release candidate encompassing the full AWS Arena platform.
 - Simplified the API Gateway for plain HTTP Floci calls and native CloudWatch Smithy RPC v2 CBOR forwarding.
 - Updated the Arena Portal Scenario Bank to a certification-first 6-card picker (`Browse All Labs` preserved) and hid the AI Scenario Studio tab from the default UI while keeping `/api/arena/studio/proveout` intact for Live Prove-Out.
 - Updated `setup.sh` confirmation prompts to accurately reflect `--prebuilt` mode.
+- Refreshed release toolchain and dependencies: Go `1.27`, Alpine `3.25`, Node `26`, React `19`, Vite `8`, Vitest `5`, TypeScript `7`, jsdom `31`, xterm `6`, Cloudscape updates, bumped GitHub Actions (`checkout@v7`, `setup-go@v7`, `setup-node@v7`, `docker/setup-buildx-action@v4`, `docker/setup-qemu-action@v4`, `docker/login-action@v4`, `docker/build-push-action@v7`), and Dependabot package grouping.
 
 ### Fixed
 - Implemented missing X-Ray `CreateGroup`, `GetGroups`, and `DeleteGroup` handlers in `backend/internal/observability/xray.go` (fixing `m15-dva-xray-trace-group` and `m16-dva-stepfunctions-xray-logs`).
 - Honored optional `{"enable": false}` on GuardDuty `CreateDetector` so disabled-detector labs start in `DISABLED` state (`m15-scs-guardduty-enable-detector`).
 - Added bounded `4 × 1s` retry on Live Prove-Out Stage 5 (`FinalChecks`) to absorb async `vpc-agent` route reloads (`m3-lambda-vpc-vpce-s3`).
 - Updated M3/M15/M16 EC2 scenarios to reference seeded `ami-arena-al2023` instead of `ami-al2023`, and added a Route 53 validation CNAME assertion to `m15-saa-acm-route53-dns-validation`.
+- Added AWS's default self-referencing all-traffic ingress rule to newly created VPC default Security Groups, and added strict case-sensitive `ValidatePolicyDoc` enforcement in IAM (`MalformedPolicyDocument` on lowercase `Effect`, empty `Statement`, or missing `Action`).
+- Tightened `lambda_url` (`auth_type`), `cw_alarm` (`namespace`, `metric_name`, `threshold`, `comparison_operator`), and `ProbeVPC` (effective subnet route table `0.0.0.0/0 → igw-*`) checks, fixed `m5-soa-iam-permissions-boundary` to preserve least-privilege boundary instead of deleting it, and aligned `m3-rds-secrets-ssm-audit` briefing.
+- Fixed `scripts/verify-b1.sh` tier assertions, added `scripts/verify-all-scenarios.sh` for 80-lab Live Prove-Out, and removed 3 duplicate ECR lifecycle ops in `registry/capabilities.yaml`.
 
 ### Security
 - Added `internal/localguard` CSRF, `Origin`, `Sec-Fetch-Site`, loopback/console `Host`, and `application/json` content-type guards on `/api/arena/*`, `/api/console/*`, and CodeCommit `/git/*` (blocking drive-by browser requests and DNS rebinding).
@@ -32,15 +38,10 @@ Open-source release candidate encompassing the full AWS Arena platform.
 - Hardened CodeBuild, Glue, and Batch containers (`CapDrop: ALL`, `no-new-privileges`, `PidsLimit`, memory/CPU caps, timeouts); fixed Glue's teardown label (`aws-arena.session`); added symlink/`Lstat` containment checks on CodeBuild S3 artifact uploads and removed host `runLocalPhase` fallback.
 - Added AppSync HTTP data-source SSRF guard (blocking link-local/metadata IPs, Arena loopback control-plane ports, and arbitrary external hosts by default).
 - Enforced header-auth SigV4 ±15-minute replay window and mandatory `host`/`x-amz-date` in `SignedHeaders`, blocked host-file attributes (`aws_s3_object.source`, `aws_lambda_function.filename`, `source_code_file`) in Terraform HCL allowlist, panicked on `crypto/rand.Read` failure in IAM/STS token generators, and tightened SQLite DB directory permissions to `0700`.
-- Upgraded `alpine:3.21` → `alpine:3.23`, added SHA256 checksum verification for `kind`/`kubectl`/`terraform` downloads, added `permissions: contents: read`, `gofmt`, `go mod tidy -diff`, and `govulncheck` to CI, and added `.github/dependabot.yml`.
+- Upgraded `alpine:3.21` → `alpine:3.25` and CI Go toolchain to `1.27.x` (`govulncheck` clean), added SHA256 checksum verification for `kind`/`kubectl`/`terraform` downloads, added `permissions: contents: read`, `gofmt`, `go mod tidy -diff`, and `govulncheck` to CI, and added `.github/dependabot.yml`.
 - Closed a Terraform HCL sandbox bypass where `${...}` / `%{...}` templates inside heredocs were stripped before `tfDangerousFn` validation.
 - Defaulted native server binds to `127.0.0.1` via `ARENA_BIND_ADDR` across all listeners — including SES SMTP (`:1025`) and IoT MQTT (`:1883`) — overridden to `0.0.0.0` only inside `Dockerfile` where `setup.sh` publishes host ports strictly on `127.0.0.1`.
 - Fixed `CODE_OF_CONDUCT.md` to direct private conduct reports to maintainer contact channels rather than public GitHub Issues, and added Supported Versions and triage expectations to `SECURITY.md`.
-
-### Fixed
-- Added AWS's default self-referencing all-traffic ingress rule to newly created VPC default Security Groups, and added strict case-sensitive `ValidatePolicyDoc` enforcement in IAM (`MalformedPolicyDocument` on lowercase `Effect`, empty `Statement`, or missing `Action`).
-- Tightened `lambda_url` (`auth_type`), `cw_alarm` (`namespace`, `metric_name`, `threshold`, `comparison_operator`), and `ProbeVPC` (effective subnet route table `0.0.0.0/0 → igw-*`) checks, fixed `m5-soa-iam-permissions-boundary` to preserve least-privilege boundary instead of deleting it, and aligned `m3-rds-secrets-ssm-audit` briefing.
-- Fixed `scripts/verify-b1.sh` tier assertions, added `scripts/verify-all-scenarios.sh` for 80-lab Live Prove-Out, and removed 3 duplicate ECR lifecycle ops in `registry/capabilities.yaml`.
 
 ### Removed
 - Removed `runtime/aws-emulator/` following the Floci 2.7.0 migration.
