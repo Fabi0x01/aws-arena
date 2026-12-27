@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@cloudscape-design/board-components": "^3.0.260",
-    "@cloudscape-design/chart-components": "^1.0.176",
+    "@cloudscape-design/chart-components": "^1.0.177",
     "@cloudscape-design/code-view": "^3.0.204",
     "@cloudscape-design/collection-hooks": "^1.0.113",
     "@cloudscape-design/components": "^3.0.850",
